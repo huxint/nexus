@@ -23,6 +23,7 @@ export namespace huxint::nexus {
     using huxint::nexus::operation_cancelled;
     using huxint::nexus::submit_error;
     using huxint::nexus::submit_error_of;
+    using huxint::nexus::submit_status;
     using huxint::nexus::task;
 
     using huxint::nexus::when_all;

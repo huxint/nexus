@@ -4,7 +4,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 namespace huxint::nexus {
 
@@ -43,7 +42,7 @@ namespace huxint::nexus {
 
     /// 特性标签: priority - 启用分层优先级队列
     inline constexpr detail::priority_flag priority{};
-    /// 特性标签: cancellable - 任务可携带 std::stop_token 协作取消
+    /// 特性标签: cancellable - 启用返回 std::expected<std::stop_source, submit_error> 的 execute 重载
     inline constexpr detail::cancellable_flag cancellable{};
     /// 特性标签: trace - 启用调试钩子
     inline constexpr detail::trace_flag trace{};

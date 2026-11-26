@@ -1,4 +1,5 @@
 #pragma once
+#include "nexus/detail/contract_assert.hpp"
 #include <concepts>
 #include <cstddef>
 
@@ -31,6 +32,16 @@ namespace huxint::nexus::detail {
             head_ = n;
             ++size_;
             return true;
+        }
+
+        /// 接管一整条已串好的空闲链表
+        /// @pre 当前缓存为空且 count <= Capacity
+        void adopt(Node* list, std::size_t count) noexcept {
+            NEXUS_CONTRACT_ASSERT(head_ == nullptr && size_ == 0);
+            NEXUS_CONTRACT_ASSERT(count <= Capacity);
+            NEXUS_CONTRACT_ASSERT((list == nullptr) == (count == 0));
+            head_ = list;
+            size_ = count;
         }
 
         /// 取一个节点; 空则 nullptr

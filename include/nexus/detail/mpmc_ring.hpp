@@ -3,7 +3,6 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
-#include <cstdint>
 #include <span>
 #include <type_traits>
 
@@ -28,15 +27,15 @@ namespace huxint::nexus::detail {
             std::size_t pos = tail_.load(std::memory_order_relaxed);
             for (;;) {
                 cell& c = cells_[pos & mask];
-                std::intptr_t seq = c.seq.load(std::memory_order_acquire);
-                std::intptr_t dif = seq - static_cast<std::intptr_t>(pos);
+                const std::size_t seq = c.seq.load(std::memory_order_acquire);
+                const auto dif = static_cast<std::ptrdiff_t>(seq - pos);
                 if (dif == 0) {
                     if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed,
                                                     std::memory_order_relaxed)) {
                         // seq == pos 即该槽对本轮位置为空; CAS 成功后本线程独占
                         // 该槽, 直至把 seq 发布为 pos+1
                         c.value = value;
-                        c.seq.store(static_cast<std::intptr_t>(pos) + 1, std::memory_order_release);
+                        c.seq.store(pos + 1, std::memory_order_release);
                         return true;
                     }
                 } else if (dif < 0) {
@@ -53,16 +52,15 @@ namespace huxint::nexus::detail {
             std::size_t pos = head_.load(std::memory_order_relaxed);
             for (;;) {
                 cell& c = cells_[pos & mask];
-                std::intptr_t seq = c.seq.load(std::memory_order_acquire);
-                std::intptr_t dif = seq - (static_cast<std::intptr_t>(pos) + 1);
+                const std::size_t seq = c.seq.load(std::memory_order_acquire);
+                const auto dif = static_cast<std::ptrdiff_t>(seq - (pos + 1));
                 if (dif == 0) {
                     if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed,
                                                     std::memory_order_relaxed)) {
                         // seq == pos+1 即该槽已写入待弹出; CAS 成功后本线程独占
                         // 该槽, 直至把 seq 发布为 pos+Capacity(下一轮的空)
                         T v = c.value;
-                        c.seq.store(static_cast<std::intptr_t>(pos) + Capacity,
-                                    std::memory_order_release);
+                        c.seq.store(pos + Capacity, std::memory_order_release);
                         return v;
                     }
                 } else if (dif < 0) {
@@ -82,11 +80,11 @@ namespace huxint::nexus::detail {
             std::size_t pos = head_.load(std::memory_order_relaxed);
             for (;;) {
                 std::size_t count = 0;
-                std::intptr_t dif = 0;
+                std::ptrdiff_t dif = 0;
                 for (; count < limit; ++count) {
-                    const auto slot = pos + count;
-                    const auto seq = cells_[slot & mask].seq.load(std::memory_order_acquire);
-                    dif = seq - (static_cast<std::intptr_t>(slot) + 1);
+                    const std::size_t slot = pos + count;
+                    const std::size_t seq = cells_[slot & mask].seq.load(std::memory_order_acquire);
+                    dif = static_cast<std::ptrdiff_t>(seq - (slot + 1));
                     if (dif != 0) {
                         break;
                     }
@@ -105,8 +103,7 @@ namespace huxint::nexus::detail {
                 for (std::size_t i = 0; i < count; ++i) {
                     cell& c = cells_[(pos + i) & mask];
                     out[i] = c.value;
-                    c.seq.store(static_cast<std::intptr_t>(pos + i) + Capacity,
-                                std::memory_order_release);
+                    c.seq.store(pos + i + Capacity, std::memory_order_release);
                 }
                 return count;
             }
@@ -114,9 +111,10 @@ namespace huxint::nexus::detail {
 
         [[nodiscard]]
         std::size_t size_approx() const noexcept {
-            auto h = head_.load(std::memory_order_relaxed);
-            auto t = tail_.load(std::memory_order_relaxed);
-            return t > h ? t - h : 0;
+            const auto h = head_.load(std::memory_order_relaxed);
+            const auto t = tail_.load(std::memory_order_relaxed);
+            const auto d = static_cast<std::ptrdiff_t>(t - h);
+            return d > 0 ? static_cast<std::size_t>(d) : 0;
         }
 
     private:
@@ -125,7 +123,7 @@ namespace huxint::nexus::detail {
         /// 8%. 代价是环体积四倍, 池的常驻内存因此由容量直接决定
         /// (见 queue_cap 缺省值的取舍)
         struct alignas(64) cell {
-            std::atomic<std::intptr_t> seq;
+            std::atomic<std::size_t> seq;
             T value{};
         };
 

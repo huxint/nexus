@@ -26,8 +26,9 @@ namespace huxint::nexus::detail {
     public:
         /// 仅所有者线程调用. 满则返回 false(不阻塞, 不覆盖)
         bool push(T value) noexcept {
-            std::size_t b = bottom_.load(std::memory_order_relaxed);
-            if (b - top_.load(std::memory_order_acquire) >= Capacity) {
+            const std::size_t b = bottom_.load(std::memory_order_relaxed);
+            const std::size_t t = top_.load(std::memory_order_acquire);
+            if (static_cast<std::ptrdiff_t>(b - t) >= static_cast<std::ptrdiff_t>(Capacity)) {
                 return false;
             }
             // 通过容量检查即槽 b&mask 归本线程独占: bottom 发布前窃取者读不到它
@@ -43,61 +44,74 @@ namespace huxint::nexus::detail {
         [[nodiscard]]
         T pop() noexcept {
             std::size_t b = bottom_.load(std::memory_order_relaxed);
-            if (b == top_.load(std::memory_order_acquire)) {
+            if (static_cast<std::ptrdiff_t>(b - top_.load(std::memory_order_acquire)) <= 0) {
                 return nullptr;
             }
             b -= 1;
-            bottom_.store(b, std::memory_order_relaxed);
+            // 所有者对 bottom_ 的每次写都用 release, 延续此前 push 建立的释放链
+            // (C++20 起同线程的 relaxed store 不再延续 release sequence)
+            bottom_.store(b, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_seq_cst); // 与 steal 的 CAS 竞争
             std::size_t t = top_.load(std::memory_order_relaxed);
-            if (t <= b) {
+            if (static_cast<std::ptrdiff_t>(b - t) >= 0) {
                 T v = slots_[b & mask].load(std::memory_order_relaxed);
                 if (t == b) { // 最后一个元素: 与窃取者 CAS 决出归属
                     if (!top_.compare_exchange_strong(t, t + 1, std::memory_order_seq_cst,
                                                       std::memory_order_relaxed)) {
                         v = nullptr; // 输给窃取者(赢家已认领该元素)
                     }
-                    bottom_.store(b + 1, std::memory_order_relaxed);
+                    bottom_.store(b + 1, std::memory_order_release);
                 }
                 return v;
             }
-            bottom_.store(b + 1, std::memory_order_relaxed); // 队列已被偷空, 回滚
+            bottom_.store(b + 1, std::memory_order_release); // 队列已被偷空, 回滚
             return nullptr;
         }
 
-        /// 任意线程调用. FIFO 偷取队头; 空或竞争失败返回 nullptr
+        /// 任意线程调用. FIFO 偷取队头; RetryOnContention=false 时空或竞争失败返回 nullptr,
+        /// RetryOnContention=true 时跳过宽松预检并在 CAS 竞争失败后重试至取到元素或确认队列为空
+        template <bool RetryOnContention = false>
         [[nodiscard]]
         T steal() noexcept {
-            // 无栅栏预检: 空队列直接走人, 不付 Dekker 栅栏的代价. 误判"空"
-            // 完全良性(调用方本就容忍偷取失败), 漏判由下方完整路径兜住.
-            // 空闲 worker 在自旋预算里反复扫 n_threads x LEVELS 个 victim,
-            // 稳态下全部命中此快路径
-            if (top_.load(std::memory_order_relaxed) >= bottom_.load(std::memory_order_relaxed)) {
-                return nullptr;
+            if constexpr (!RetryOnContention) {
+                // 无栅栏预检: 空队列直接走人, 不付 Dekker 栅栏的代价. 误判"空"
+                // 完全良性(常规窃取容忍单次失败), 漏判由下方完整路径兜住.
+                // 空闲 worker 在自旋预算里反复扫 n_threads x LEVELS 个 victim,
+                // 稳态下全部命中此快路径
+                const std::size_t t0 = top_.load(std::memory_order_relaxed);
+                const std::size_t b0 = bottom_.load(std::memory_order_relaxed);
+                if (static_cast<std::ptrdiff_t>(b0 - t0) <= 0) {
+                    return nullptr;
+                }
             }
-            std::size_t t = top_.load(std::memory_order_acquire);
-            std::atomic_thread_fence(std::memory_order_seq_cst); // 与 pop 的 bottom 递减定序
-            std::size_t b = bottom_.load(std::memory_order_acquire);
-            if (t >= b) {
-                return nullptr;
+            for (;;) {
+                std::size_t t = top_.load(std::memory_order_acquire);
+                std::atomic_thread_fence(std::memory_order_seq_cst); // 与 pop 的 bottom 递减定序
+                const std::size_t b = bottom_.load(std::memory_order_acquire);
+                if (static_cast<std::ptrdiff_t>(b - t) <= 0) {
+                    return nullptr;
+                }
+                // 必须"先读槽, 后 CAS": CAS 一旦成功 top 即推进, 所有者的 push
+                // 容量检查随之放行同一槽位并写入新值; 此时再读(或写回)该槽
+                // 会取到被覆盖的值 / 清空刚入队的任务. 竞争失败者丢弃所读指针
+                T v = slots_[t & mask].load(std::memory_order_relaxed);
+                if (top_.compare_exchange_strong(t, t + 1, std::memory_order_seq_cst,
+                                                 std::memory_order_relaxed)) {
+                    return v;
+                }
+                if constexpr (!RetryOnContention) {
+                    return nullptr;
+                }
             }
-            // 必须"先读槽, 后 CAS": CAS 一旦成功 top 即推进, 所有者的 push
-            // 容量检查随之放行同一槽位并写入新值; 此时再读(或写回)该槽
-            // 会取到被覆盖的值 / 清空刚入队的任务. 竞争失败者丢弃所读指针
-            T v = slots_[t & mask].load(std::memory_order_relaxed);
-            if (!top_.compare_exchange_strong(t, t + 1, std::memory_order_seq_cst,
-                                              std::memory_order_relaxed)) {
-                return nullptr;
-            }
-            return v;
         }
 
         /// 近似尺寸(仅调度启发与观测用, 不作同步依据)
         [[nodiscard]]
         std::size_t size_approx() const noexcept {
-            auto b = bottom_.load(std::memory_order_relaxed);
-            auto t = top_.load(std::memory_order_relaxed);
-            return b > t ? b - t : 0;
+            const auto b = bottom_.load(std::memory_order_relaxed);
+            const auto t = top_.load(std::memory_order_relaxed);
+            const auto d = static_cast<std::ptrdiff_t>(b - t);
+            return d > 0 ? static_cast<std::size_t>(d) : 0;
         }
 
     private:

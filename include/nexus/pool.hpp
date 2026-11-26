@@ -5,6 +5,7 @@
 #include "nexus/detail/global_queue.hpp"
 #include "nexus/detail/mpmc_ring.hpp"
 #include "nexus/detail/node_cache.hpp"
+#include "nexus/detail/sbo_function.hpp"
 #include "nexus/detail/spinlock.hpp"
 #include "nexus/tags.hpp"
 #include "nexus/task.hpp"
@@ -15,6 +16,7 @@
 #include <bit>
 #include <chrono>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -46,6 +48,31 @@ namespace huxint::nexus {
 
     namespace detail {
 
+        /// 任务节点: 窃取队列与全局队列上流转的实体. 稳态由每 worker 空闲链表回收;
+        /// 队列槽中仅存指针(平凡可拷贝), 保证 Chase-Lev 读-CAS 语义安全
+        ///
+        /// 布局: 热字段连续排在节点头部 - 链接字(偏移 0), 闭包的分发表指针(8),
+        /// 闭包本体(16 起). 节点在提交线程与执行线程之间来回流转, 构造、执行、
+        /// 回收碰的都是这一段; 小闭包的任务因此多数只碰一条缓存行.
+        /// 节点保持 128B, 按 max_align_t 对齐
+        struct alignas(std::max_align_t) task_node {
+            /// 闭包缓冲容量: 128B 减去链接字与分发表指针
+            static constexpr std::size_t sbo_bytes = 128 - 2 * sizeof(void*);
+            using body_t = sbo_function<sbo_bytes, void(bool), alignof(std::max_align_t)>;
+
+            /// 批量提交暂存、全局队列溢出与空闲节点复用此链接, 每个节点同时只在一条链上.
+            task_node* next = nullptr;
+            /// 任务闭包. 实参 run: true = 执行; false = 已入队任务在关闭 discard 时被丢弃,
+            /// 闭包据此完成取消收尾(终结结果通道、汇总计数或发出 cancelled 追踪事件)
+            body_t body;
+        };
+        static_assert(sizeof(task_node) == 128, "task_node must remain 128 bytes");
+        /// 闭包缓冲落在 max_align_t 对齐的地址上: 兑现 body_t 的 InplaceAlign
+        static_assert((offsetof(task_node, body) + task_node::body_t::storage_offset) %
+                              alignof(std::max_align_t) ==
+                          0,
+                      "task_node must place the closure buffer at a max-aligned offset");
+
         /// worker 线程上下文: 空闲节点缓存 + 分层本地 deque
         template <std::size_t Levels, std::size_t LocalCap, std::size_t CacheCap>
         struct alignas(64) worker_ctx {
@@ -63,28 +90,40 @@ namespace huxint::nexus {
         inline constinit thread_local std::size_t tls_external_cell = SIZE_MAX;
         inline constinit std::atomic<std::size_t> g_cell_seq{0};
 
-        /// 可提交的 callable: 直接可调用, 或以 std::stop_token 为首参可调用
+        /// 提交闭包按衰减值捕获 F 与实参, 并以右值移动调用
+        template <typename F, typename... Args>
+        concept capturable = std::constructible_from<std::decay_t<F>, F&&> &&
+                             (std::constructible_from<std::decay_t<Args>, Args&&> && ...);
+
+        /// 仅在无 token 直接调用不可行时匹配 stop_token 首参:
+        /// 变参泛型 callable(如 [](auto&&...))优先按普通调用处理, 与 execute 一致
+        template <typename F, typename... Args>
+        inline constexpr bool takes_token_v =
+            std::invocable<std::decay_t<F>&&, std::stop_token, std::decay_t<Args>&&...> &&
+            !std::invocable<std::decay_t<F>&&, std::decay_t<Args>&&...>;
+
+        /// 可提交的 callable: 可按值捕获, 且直接可调用或以 std::stop_token 为首参可调用
         template <typename F, typename... Args>
         concept submittable =
-            std::invocable<F, Args...> || std::invocable<F, std::stop_token, Args...>;
+            capturable<F, Args...> &&
+            (std::invocable<std::decay_t<F>&&, std::decay_t<Args>&&...> ||
+             std::invocable<std::decay_t<F>&&, std::stop_token, std::decay_t<Args>&&...>);
 
-        template <typename F, typename... Args>
-        inline constexpr bool takes_token_v = std::invocable<F, std::stop_token, Args...>;
-
-        /// submit 的结果类型: token 感知调用优先匹配
+        /// submit 的结果类型: 普通调用优先, 否则匹配 stop_token 首参
         template <typename F, typename... Args>
         struct submit_result {
-            using type = std::invoke_result_t<F, Args...>;
+            using type = std::invoke_result_t<std::decay_t<F>&&, std::decay_t<Args>&&...>;
         };
         template <typename F, typename... Args>
             requires takes_token_v<F, Args...>
         struct submit_result<F, Args...> {
-            using type = std::invoke_result_t<F, std::stop_token, Args...>;
+            using type =
+                std::invoke_result_t<std::decay_t<F>&&, std::stop_token, std::decay_t<Args>&&...>;
         };
         template <typename F, typename... Args>
         using submit_result_t = typename submit_result<F, Args...>::type;
 
-        /// 池私有设施的库内访问口: 批量汇合(parallel_for)经此接线
+        /// 池私有设施的库内访问口: 批量汇合(parallel_for)与调度器(execution.hpp)经此接线
         struct pool_access;
 
     } // namespace detail
@@ -102,13 +141,13 @@ namespace huxint::nexus {
      * 之间核对完成总数, 同时取得任务写入的可见性. 外部提交的登记与关闭闸门
      * 以 seq_cst 定序(见 admit / is_idle)
      *
-     * 零 throw: 库自身的一切失败经 std::expected 或任务的结果通道报告(submit
-     * 的提交失败折入 task, 经 submit_error_of 还原); 任务体异常被捕获并透传至
-     * 结果通道; execute 要求 callable 为 noexcept - 从类型系统保证遗忘型任务零
-     * 异常逃逸(连带排斥了拷贝构造会抛的实参). 唯一的例外是 submit / submit_each
-     * 在提交期运行的**用户代码** - callable 与实参的拷贝/移动构造: 其中的
-     * bad_alloc 折成 submit_error::out_of_memory, 其余异常原样透传给调用方
-     * (误标为 OOM 反而丢失了真实成因)
+     * 零 throw: 库自身的一切失败经 std::expected / submit_status 或任务的结果通道报告
+     * (submit 的提交失败折入 task, 经 submit_error_of 还原); submit / submit_each
+     * 的任务体异常被捕获并透传至结果通道; execute 与 fork_join 的入队分支要求任务体
+     * 调用本身 noexcept, 保证工作线程上遗忘型任务零异常逃逸. 所有按值捕获的提交入口
+     * (含 submit, submit_each, execute, fork_join)在提交期运行的**用户代码**(callable
+     * 与实参的拷贝/移动构造, 以及 submit_each 的输入区间求值)若抛出异常: bad_alloc 折成
+     * submit_error::out_of_memory, 其余用户异常原样透传给调用方(不误标为 OOM)
      *
      * 取消: 每个任务状态都带取消标志, 未开跑即取消的任务体被跳过并标记
      * operation_cancelled; 真正的 stop_source 仅在 callable 轮询 token 时实体化
@@ -151,13 +190,14 @@ namespace huxint::nexus {
         static constexpr std::size_t GLOBAL_LANE_CAP = GLOBAL_CAP / GLOBAL_LANES;
         static constexpr std::size_t GLOBAL_ROTATE_PROBES = 16;
         static constexpr std::size_t GLOBAL_BATCH = std::min<std::size_t>(LOCAL_CAP, 8);
-        /// stopping 置位后 worker 嵌套提交的放行预算: 防"自适应派生"型任务
+        /// draining 期 worker 嵌套提交的放行预算: 防"自适应派生"型任务
         /// (派生速率不衰减)在关闭窗口内无限繁殖令 shutdown 永不返回.
         /// 覆盖约 depth-21 满二叉树的派生量, 耗尽退回拒绝(stopped);
         /// 正常运行零触碰
         static constexpr std::int64_t DRAIN_NESTED_BUDGET = 4'000'000;
         static constexpr int PAUSE_BATCH = 16; ///< 每轮探测间的让核步长
         static constexpr std::size_t MAX_THREADS = 65536;
+        enum class gate_state : std::uint8_t { open, draining, discarding };
         /// 高 32 位计自旋者, 低 31 位计睡眠者, 第 31 位登记 discard 等待者.
         /// MAX_THREADS 使两侧计数不会进位到其他字段.
         static constexpr std::uint64_t SPINNER_UNIT = std::uint64_t{1} << 32;
@@ -278,9 +318,10 @@ namespace huxint::nexus {
          * @pre opts.threads ≤ MAX_THREADS
          * @pre 带 worker_cap<N> 标签时 opts.threads ≤ N
          */
-        explicit basic_pool(options opts = {}) pre(opts.threads <= MAX_THREADS)
-            pre(WORKER_CAP == 0 || opts.threads <= WORKER_CAP)
+        explicit basic_pool(options opts = {})
             : hooks_(take_hooks(opts)), spin_budget_(opts.spin_budget) {
+            NEXUS_CONTRACT_ASSERT(opts.threads <= MAX_THREADS);
+            NEXUS_CONTRACT_ASSERT(WORKER_CAP == 0 || opts.threads <= WORKER_CAP);
             n_threads_ = opts.threads
                              ? opts.threads
                              : std::max<std::size_t>(std::jthread::hardware_concurrency(), 1uz);
@@ -295,9 +336,8 @@ namespace huxint::nexus {
             ctxs_ = std::make_unique<worker_ctx_t[]>(n_threads_);
             node_pool_ = std::make_unique<node_pool_t>();
             producer_caches_ = std::make_unique<producer_cache[]>(EXTERNAL_CELLS);
-            // 预留全部地址, 先准备构造线程的普通优先级分片, 其余分片按需初始化.
+            // 预留全部地址, 各分片在首次发布时按需构造.
             globals_ = std::make_unique_for_overwrite<global_array_t>();
-            global_lane(external_cell() - n_threads_, level_of(task_priority::normal));
             cells_ = std::make_unique<accounting_cell[]>(n_threads_ + EXTERNAL_CELLS);
             try {
                 spawn_workers();
@@ -369,8 +409,8 @@ namespace huxint::nexus {
          *
          * 与逐元素 submit 的差异仅在通知摊薄与两阶段提交:
          *  - 阶段一构建全部节点(不入队), 构建期失败整体回滚, 无半成品;
-         *  - 阶段二整批一次登记, 仅 stopping 可败 - 此时整批以取消语义
-         *    终结, 无一入队; 获准则依序发布
+         *  - 阶段二整批一次登记, 仅池已关闭可败 - 此时整批回滚并以 stopped
+         *    报错, 无一入队; 获准则依序发布
          *
          * 元素按值拷贝进各闭包(任务并发执行, 不得共享可变状态); 零拷贝
          * 需求请用 parallel_map/parallel_for. callable 同样支持 stop_token
@@ -378,9 +418,11 @@ namespace huxint::nexus {
          */
         template <typename Rng, typename F>
             requires std::ranges::input_range<Rng> &&
+                     std::constructible_from<std::ranges::range_value_t<Rng>,
+                                             std::ranges::range_reference_t<Rng>> &&
                      detail::submittable<F&, std::ranges::range_value_t<Rng>>
         [[nodiscard]]
-        auto submit_each(Rng&& rng, F f)
+        auto submit_each(Rng&& rng, F&& f)
             -> std::expected<std::vector<task<detail::submit_result_t<
                                  F, std::ranges::range_value_t<Rng>>>>,
                              submit_error> {
@@ -390,22 +432,27 @@ namespace huxint::nexus {
 
             std::vector<task<R>> out;
             if constexpr (std::ranges::sized_range<Rng>) {
+                const auto n = std::ranges::size(rng);
+                if (exceeds_max_size(n, out.max_size())) [[unlikely]] {
+                    return std::unexpected(submit_error::out_of_memory);
+                }
                 try {
-                    out.reserve(static_cast<std::size_t>(std::ranges::size(rng)));
+                    out.reserve(static_cast<std::size_t>(n));
                 } catch (const std::bad_alloc&) {
                     return std::unexpected(submit_error::out_of_memory);
                 }
             }
             auto ok = emit_each(self, rng, [&](auto&& e) -> std::pair<node_t*, tracer_t> {
                 // 句柄槽先于节点备好: 节点一经建成即归骨架回滚, 其后的登记不得再抛
-                if (out.size() == out.capacity()) {
-                    out.reserve(out.empty() ? 16 : out.capacity() * 2);
+                if (out.size() == out.max_size()) [[unlikely]] {
+                    return {nullptr, {}};
                 }
+                out.emplace_back();
                 std::shared_ptr<detail::shared_state<R>> st;
                 auto built = build_submit_node(self, task_priority::normal, st, f,
                                                elem_t(std::forward<decltype(e)>(e)));
                 if (built.first) {
-                    out.emplace_back(std::move(st));
+                    out.back() = task<R>{std::move(st)};
                 }
                 return built;
             });
@@ -416,13 +463,16 @@ namespace huxint::nexus {
         }
 
         /**
-         * @brief 即发即忘执行(无结果通道). callable 必须 noexcept - 编译期强制
+         * @brief 即发即忘执行(无结果通道). 任务体调用必须 noexcept - 编译期强制
          *
-         * @return 失败仅在提交边界发生(池已停 / 内存不足). 即发即忘的调用方
-         *         通常不关心, 故不强制检查
+         * @return 失败仅在提交边界发生(池已停 / 内存不足); 提交期用户捕获构造抛出的
+         *         非 bad_alloc 异常原样透传. 即发即忘的调用方通常不关心提交被拒,
+         *         故不强制检查返回值
          */
         template <typename F, typename... Args>
-            requires(std::is_nothrow_invocable_v<F, Args...>)
+            requires(!std::same_as<std::remove_cvref_t<F>, task_priority>) &&
+                    detail::capturable<F, Args...> &&
+                    std::is_nothrow_invocable_v<std::decay_t<F>&&, std::decay_t<Args>&&...>
         submit_status execute(F&& f, Args&&... args) {
             return guard_oom([&] {
                 return execute_impl(task_priority::normal, std::forward<F>(f),
@@ -432,7 +482,8 @@ namespace huxint::nexus {
 
         /// 即发即忘 + 优先级 @requires priority 标签
         template <typename F, typename... Args>
-            requires(PRIORITY && std::is_nothrow_invocable_v<F, Args...>)
+            requires(PRIORITY) && detail::capturable<F, Args...> &&
+                    std::is_nothrow_invocable_v<std::decay_t<F>&&, std::decay_t<Args>&&...>
         submit_status execute(task_priority prio, F&& f, Args&&... args) {
             return guard_oom(
                 [&] { return execute_impl(prio, std::forward<F>(f), std::forward<Args>(args)...); });
@@ -440,11 +491,12 @@ namespace huxint::nexus {
 
         /// 可取消的即发即忘执行, 返回取消源 @requires cancellable 标签
         /// 互斥约束: 无 token 也可调用的 callable 一律归普通重载 - 泛型
-        /// callable(如 [](auto&&...))对两条路皆可行, 不加排斥则二义
+        /// callable(如 [](auto&&...) noexcept)对两条路皆可行, takes_token_v 排斥之
         template <typename F, typename... Args>
-            requires(CANCELLABLE_TAG && detail::takes_token_v<F, Args...> &&
-                     std::is_nothrow_invocable_v<F, std::stop_token, Args...> &&
-                     !std::is_nothrow_invocable_v<F, Args...>)
+            requires(!std::same_as<std::remove_cvref_t<F>, task_priority>) && CANCELLABLE_TAG &&
+                    detail::capturable<F, Args...> && detail::takes_token_v<F, Args...> &&
+                    std::is_nothrow_invocable_v<std::decay_t<F>&&, std::stop_token,
+                                                std::decay_t<Args>&&...>
         [[nodiscard]]
         std::expected<std::stop_source, submit_error> execute(F&& f, Args&&... args) {
             return guard_oom([&] {
@@ -455,9 +507,10 @@ namespace huxint::nexus {
 
         /// 可取消 + 优先级 @requires priority 与 cancellable 标签
         template <typename F, typename... Args>
-            requires(PRIORITY && CANCELLABLE_TAG && detail::takes_token_v<F, Args...> &&
-                     std::is_nothrow_invocable_v<F, std::stop_token, Args...> &&
-                     !std::is_nothrow_invocable_v<F, Args...>)
+            requires(PRIORITY && CANCELLABLE_TAG) && detail::capturable<F, Args...> &&
+                    detail::takes_token_v<F, Args...> &&
+                    std::is_nothrow_invocable_v<std::decay_t<F>&&, std::stop_token,
+                                                std::decay_t<Args>&&...>
         [[nodiscard]]
         std::expected<std::stop_source, submit_error> execute(task_priority prio, F&& f,
                                                               Args&&... args) {
@@ -479,7 +532,9 @@ namespace huxint::nexus {
          * 提交失败(已停/OOM)则 g 不执行, 以免半棵计算树落空
          */
         template <typename F1, typename F2>
-            requires std::is_nothrow_invocable_v<F1&>
+            requires detail::capturable<F1> &&
+                     std::is_nothrow_invocable_v<std::decay_t<F1>&&> &&
+                     std::invocable<F2&&>
         submit_status fork_join(F1&& f, F2&& g) {
             // 先入队的 f 先可窃取, 再跑内联分支(work-first). g 置于 OOM 守卫之外:
             // 其异常(含 bad_alloc)属直接调用语义, 不得被折成提交失败
@@ -494,8 +549,9 @@ namespace huxint::nexus {
         /// 阻塞直至全部任务完成(排队 + 运行中). 虚假唤醒安全.
         /// 唤醒由"干完手头活的 worker"在取活落空时发出(见 announce_idle),
         /// 常态紧跟最后一次完成, 登记竞态由自旋者登记与入睡前的通告收敛
-        /// @pre 调用者不得是本池的 worker - 其正在执行的任务自身就持有
-        ///      pending 计数, 归零永不发生, 必死锁(Debug 构建下契约断言终止)
+        /// @pre 调用者不得运行在本池的 worker 上(含任务体、trace 钩子、内联续延及
+        ///      捕获对象的析构) - 当前任务的完成计数尚未发布, 等待归零必自锁
+        ///      (Debug 构建下契约断言终止)
         void wait() const noexcept {
             NEXUS_CONTRACT_ASSERT(!in_own_worker());
             if (is_idle()) {
@@ -540,30 +596,38 @@ namespace huxint::nexus {
         /// 运行中任务两种策略下都会等待完成(jthread join 的固有语义), discard
         /// 仅跳过排队任务的执行. drain 期间正在运行任务在 worker 内的嵌套
         /// 派生被放行(有限预算, 见 DRAIN_NESTED_BUDGET), 在途计算树得以
-        /// 整体完成而非中途断链. 可并发调用: 首个调用者的 policy 生效, 其余
-        /// 调用者阻塞至拆除完成后做一次空收敛
-        /// @pre 调用者不得是本池的 worker - join 自身 + 等自身完成的 pending
-        ///      归零, 必死锁(Debug 构建下契约断言终止)
+        /// 整体完成而非中途断链; discard 则连嵌套派生一并拒绝. 可并发调用:
+        /// 首个调用者的 policy 生效, 后续调用等待拆除完成后清空残留空闲节点即返回
+        /// @pre 调用者不得运行在本池的 worker 上(含任务体、trace 钩子、内联续延及
+        ///      捕获对象的析构) - join 自身线程且等待尚未发布的当前任务完成计数归零,
+        ///      必自锁(Debug 构建下契约断言终止)
         void shutdown(shutdown_policy policy = shutdown_policy::drain) noexcept {
             NEXUS_CONTRACT_ASSERT(!in_own_worker());
             // 策略选择、排空和拆除由同一调用者持有: 后来的调用必须等待其完成.
             std::lock_guard lock{shutdown_mtx_};
             // 与 admit 的登记及复查同处 seq_cst 全序, 关闭后的空闲检查
             // 必计入所有越过闸门但尚未发布到队列的提交.
-            const bool first = !stopping_.exchange(true, std::memory_order_seq_cst);
-            if (first && policy == shutdown_policy::drain) {
-                wait();
+            gate_state expected = gate_state::open;
+            const bool first = gate_.compare_exchange_strong(
+                expected,
+                policy == shutdown_policy::drain ? gate_state::draining : gate_state::discarding,
+                std::memory_order_seq_cst);
+            if (!first) {
+                flush_freelists();
+                return;
             }
-
-            drop_all_queued(); // discard 的主体; drain 时仅收敛在途提交的残留
-            // 只有排空收敛之后才允许 worker 退出: 在此之前它们是队列的唯一
-            // 消费者, 提前离场会让"已越过拒绝检查的在途提交"无人认领
-            retire_workers();
+            if (policy == shutdown_policy::drain) {
+                wait();
+                retire_workers();
+            } else {
+                drop_all_queued();
+                retire_workers();
+            }
         }
 
         [[nodiscard]]
         bool running() const noexcept {
-            return !stopping_.load(std::memory_order_acquire);
+            return gate_.load(std::memory_order_acquire) == gate_state::open;
         }
 
         [[nodiscard]]
@@ -572,6 +636,16 @@ namespace huxint::nexus {
         }
 
     private:
+        template <typename Size>
+        [[nodiscard]]
+        static constexpr bool exceeds_max_size(Size n, std::size_t max_n) noexcept {
+            if constexpr (sizeof(Size) > sizeof(std::size_t)) {
+                return n > static_cast<Size>(max_n);
+            } else {
+                return static_cast<std::size_t>(n) > max_n;
+            }
+        }
+
         /// execute 系列的公共外壳: 提交路径唯一允许逃逸的异常是分配
         /// 失败, 就地转入 expected 的错误通道(库表面零 throw). 其余异常
         /// (F 与实参的拷贝/移动)属用户代码, 原样透传
@@ -600,8 +674,10 @@ namespace huxint::nexus {
                 fire(pool->hooks_.on_begin, task_phase::begin, task_outcome::completed,
                      detail::tls_worker);
             }
+            /// 执行结束或关闭丢弃时触发: 外部线程执行 discard 排空时为 no_worker
             void end(task_outcome o) const noexcept {
-                fire(pool->hooks_.on_end, task_phase::end, o, detail::tls_worker);
+                fire(pool->hooks_.on_end, task_phase::end, o,
+                     pool->in_own_worker() ? detail::tls_worker : no_worker);
             }
 
             void fire(auto& hook, task_phase phase, task_outcome o,
@@ -678,9 +754,9 @@ namespace huxint::nexus {
          * @brief 两阶段批量提交骨架(submit_each / execute_each 共用)
          *
          *  - 阶段一逐元素经 build(e) 构建节点(不入队), 构建期失败整体回滚,
-         *    无半成品; 用节点的 next 保存提交顺序, 回滚时沿链释放;
-         *  - 阶段二整批一次登记, 仅 stopping 可败 - 此时整批以取消语义终结,
-         *    无一入队; 获准则依序发布, 按批唤醒
+         *    无半成品; 用节点的 next 保存提交顺序, 回滚时沿链释放未发布节点;
+         *  - 阶段二整批一次登记, 仅池已关闭可败 - 此时整批未发布节点直接析构
+         *    归还并以 stopped 报错, 无一入队; 获准则依序发布, 按批唤醒
          *
          * @param build 元素 -> (节点, trace 句柄); 节点为空 = 仅因 bad_alloc,
          *              其余异常(用户代码)原样透传
@@ -691,13 +767,29 @@ namespace huxint::nexus {
             node_t* tail = nullptr;
             std::size_t count = 0;
             std::conditional_t<TRACE, std::vector<tracer_t>, std::monostate> tracers;
-            auto rollback = [&]() noexcept { destroy_batch(head); };
+            auto rollback = [&]() noexcept {
+                while (head) {
+                    node_t* next = head->next;
+                    release_unrun(head, self);
+                    head = next;
+                }
+            };
 
             try {
                 if constexpr (TRACE && std::ranges::sized_range<Rng>) {
-                    tracers.reserve(static_cast<std::size_t>(std::ranges::size(rng)));
+                    const auto n = std::ranges::size(rng);
+                    if (exceeds_max_size(n, tracers.max_size())) [[unlikely]] {
+                        return std::unexpected(submit_error::out_of_memory);
+                    }
+                    tracers.reserve(static_cast<std::size_t>(n));
                 }
                 for (auto&& e : rng) {
+                    if constexpr (TRACE) {
+                        if (tracers.size() == tracers.max_size()) [[unlikely]] {
+                            rollback();
+                            return std::unexpected(submit_error::out_of_memory);
+                        }
+                    }
                     auto [node, tracer] = build(std::forward<decltype(e)>(e));
                     if (!node) [[unlikely]] {
                         rollback();
@@ -762,6 +854,7 @@ namespace huxint::nexus {
                     return task_closure{tracer, [g = make(std::forward<decltype(e)>(e))](
                                                     bool run, const tracer_t& tr) mutable noexcept {
                                             if (!run) {
+                                                tr.end(task_outcome::cancelled);
                                                 g(false);
                                                 return;
                                             }
@@ -774,15 +867,43 @@ namespace huxint::nexus {
             });
         }
 
+        /// 原始即发即忘入口(execution.hpp 的 schedule_op 经 pool_access 调用):
+        /// f 接收 bool run(true = 执行, false = 已入队任务在关闭 discard 时被丢弃)
+        template <typename F>
+            requires detail::capturable<F> &&
+                     std::is_nothrow_invocable_v<std::decay_t<F>&&, bool>
+        std::expected<void, submit_error> execute_raw(F&& f) {
+            return guard_oom([&]() -> std::expected<void, submit_error> {
+                const std::size_t self = self_worker();
+                const tracer_t tracer = make_tracer(task_priority::normal);
+                node_t* node = make_node(self, [&] {
+                    return task_closure{
+                        tracer, [f = std::forward<F>(f)](bool run, const tracer_t& tr) mutable noexcept {
+                            if (!run) {
+                                tr.end(task_outcome::cancelled);
+                                std::invoke(std::move(f), false);
+                                return;
+                            }
+                            tr.begin();
+                            std::invoke(std::move(f), true);
+                            tr.end(task_outcome::completed);
+                        }};
+                });
+                if (!node) [[unlikely]] {
+                    return std::unexpected(submit_error::out_of_memory);
+                }
+                return emit(self, node, task_priority::normal, tracer);
+            });
+        }
+
         /**
          * @brief 帮助式汇合: 阻塞至 done() 成立
          *
          * 调用者是本池 worker 时边等边执行排队任务 - 嵌套的批量汇合不会因
-         * 全部 worker 同时阻塞而死锁, 等待期间的核也不空转. 各队列都取不到活时
-         * 调用 block() 睡眠: 此刻所等的工作要么已在别的线程上运行, 要么尚在
-         * 转运中而终将被执行, 睡下不会失去进展. 非 worker 调用者直接 block
-         *
-         * @param block 睡眠至"可能已有进展"(返回后重新检查 done)
+         * 全部 worker 同时阻塞而死锁. 各队列暂时取不到活时做有界自旋 ->
+         * yield -> 有界短睡退避(50µs 倍增至 500µs), 绝不进入无限期阻塞的
+         * block(): 所等工作后续派生的子任务仍需靠本池 worker 定时重扫认领.
+         * 外部调用者直接调用 block() 阻塞等待
          */
         template <typename Done, typename Block>
         void help_until(Done&& done, Block&& block) noexcept {
@@ -794,11 +915,24 @@ namespace huxint::nexus {
             }
             const std::size_t idx = detail::tls_worker;
             std::uint32_t seed = static_cast<std::uint32_t>(idx) * 0x9E3779B9u + 1u;
+            int idle_spins = 0;
+            std::chrono::microseconds sleep_us{50};
             while (!done()) {
                 if (node_t* n = try_acquire(idx, seed)) {
                     execute_node(n, idx);
+                    idle_spins = 0;
+                    sleep_us = std::chrono::microseconds{50};
+                    continue;
+                }
+                if (idle_spins < PAUSE_BATCH) {
+                    detail::cpu_relax();
+                    ++idle_spins;
+                } else if (idle_spins == PAUSE_BATCH) {
+                    std::this_thread::yield();
+                    ++idle_spins;
                 } else {
-                    block();
+                    std::this_thread::sleep_for(sleep_us);
+                    sleep_us = std::min(sleep_us * 2, std::chrono::microseconds{500});
                 }
             }
         }
@@ -814,21 +948,17 @@ namespace huxint::nexus {
         }
 
         /// 构建 submit 型节点(状态 + 闭包), 未入队
-        /// @return 节点为空 = 仅因 bad_alloc; 其余异常(F/实参拷贝)原样传播
+        /// @return 节点为空 = 仅因节点池耗尽且分配失败; 其余异常(状态/闭包分配或用户拷贝)原样传播
         template <typename R, typename F, typename... Args>
         std::pair<node_t*, tracer_t> build_submit_node(std::size_t self, task_priority prio,
                                                        std::shared_ptr<detail::shared_state<R>>& st,
                                                        F&& f, Args&&... args) {
-            try {
-                st = detail::make_state<R>();
-                if constexpr (detail::takes_token_v<F, Args...>) {
-                    // 只有轮询 token 的任务需要真正的 stop_source(一次堆分配);
-                    // 其余任务的取消由状态内的原子标志承载. 此刻状态尚未交给
-                    // 任何其他线程, 实体化不与并发的 request_stop 竞争
-                    st->enable_stop();
-                }
-            } catch (const std::bad_alloc&) {
-                return {nullptr, {}};
+            st = detail::make_state<R>();
+            if constexpr (detail::takes_token_v<F, Args...>) {
+                // 只有轮询 token 的任务需要真正的 stop_source(一次堆分配);
+                // 其余任务的取消由状态内的原子标志承载. 此刻状态尚未交给
+                // 任何其他线程, 实体化不与并发的 request_stop 竞争
+                st->enable_stop();
             }
 
             const tracer_t tracer = make_tracer(prio);
@@ -837,9 +967,10 @@ namespace huxint::nexus {
                     tracer, [st, f = std::forward<F>(f), ... a = std::forward<Args>(args)](
                                 bool run, const tracer_t& tr) mutable noexcept {
                         if (!run) {
-                            // 从未执行即被丢弃: 以取消语义终结, 持有 task
+                            // 已入队但未执行即被丢弃: 以取消语义终结, 持有 task
                             // 句柄的一方经错误通道观测 operation_cancelled
                             st->set_cancelled();
+                            tr.end(task_outcome::cancelled);
                             st->finish();
                             return;
                         }
@@ -863,7 +994,8 @@ namespace huxint::nexus {
             try {
                 built = build_submit_node(self, prio, st, std::forward<F>(f),
                                           std::forward<Args>(args)...);
-            } catch (const std::bad_alloc&) { // 闭包堆存储; 其余用户异常原样透传
+            } catch (const std::bad_alloc&) { // 状态分配、闭包堆存储或捕获中的 bad_alloc
+                return failed_submit(std::move(st), submit_error::out_of_memory);
             }
             const auto& [node, tracer] = built;
             if (!node) [[unlikely]] {
@@ -876,13 +1008,13 @@ namespace huxint::nexus {
         }
 
         /// 提交失败折入结果通道. 状态从未交给其他线程, 就地终结即可;
-        /// 连状态都未分配出来时退回独立的失败任务
+        /// 连状态都未分配出来时退回预置的失败任务
         template <typename R>
         [[nodiscard]]
         static task<R> failed_submit(std::shared_ptr<detail::shared_state<R>> st,
                                      submit_error e) noexcept {
             if (!st) [[unlikely]] {
-                return detail::failed_task<R>(detail::submit_error_ptr(e));
+                return detail::failed_submit_task<R>(e);
             }
             st->set_exception(detail::submit_error_ptr(e));
             st->finish();
@@ -897,11 +1029,13 @@ namespace huxint::nexus {
                 return task_closure{tracer,
                                     [f = std::forward<F>(f), ... a = std::forward<Args>(args)](
                                         bool run, const tracer_t& tr) mutable noexcept {
-                                        if (run) { // 无结果通道: 丢弃即直接析构
-                                            tr.begin();
-                                            std::invoke(std::move(f), std::move(a)...);
-                                            tr.end(task_outcome::completed);
+                                        if (!run) {
+                                            tr.end(task_outcome::cancelled);
+                                            return;
                                         }
+                                        tr.begin();
+                                        std::invoke(std::move(f), std::move(a)...);
+                                        tr.end(task_outcome::completed);
                                     }};
             });
             if (!node) [[unlikely]] {
@@ -913,8 +1047,8 @@ namespace huxint::nexus {
         template <typename F, typename... Args>
         std::expected<std::stop_source, submit_error>
         execute_cancellable_impl(task_priority prio, F&& f, Args&&... args) {
-            // stop_source 的拷贝共享同一停止状态: 闭包持一份, 调用方得一份,
-            // 调用方句柄失效后任务仍可安全查询, 无须再套一层 shared_ptr
+            // stop_source 的拷贝共享同一停止状态: 闭包与调用方各持一份,
+            // 调用方销毁句柄后任务仍可安全轮询
             std::stop_source source;
             const std::size_t self = self_worker();
             const tracer_t tracer = make_tracer(prio);
@@ -923,6 +1057,7 @@ namespace huxint::nexus {
                     tracer, [source, f = std::forward<F>(f), ... a = std::forward<Args>(args)](
                                 bool run, const tracer_t& tr) mutable noexcept {
                         if (!run) {
+                            tr.end(task_outcome::cancelled);
                             return;
                         }
                         tr.begin();
@@ -970,17 +1105,18 @@ namespace huxint::nexus {
         /**
          * @brief 提交登记: 整批 k 个节点一次通过关闭闸门并记入提交数
          *
-         * 被拒时经 on_reject 整批以取消语义终结(先于完成数发布), 无一入队.
+         * 被拒时经 on_reject 释放未发布的节点(先于完成数补偿发布), 无一入队.
          * 两类调用者走两条登记路径:
          *
-         *  - **外部线程**: 登记(seq_cst RMW)、闸门复查与关闭置位同处 SC 全序 -
-         *    获准的提交先于关闭, 必被关闭方的提交快照看到. 预检拒绝稳定的停止
-         *    状态, 以免外部重试不断改变提交数, 使关闭方无法取得稳定快照
-         *  - **本池 worker(嵌套提交)**: 单写者递增(见 add_owned), 不带 lock
-         *    前缀, 也不做闸门复查. 依据是父任务不变式: 嵌套提交发生在某个运行中
-         *    任务的体内, 该任务的完成数此刻尚未发布, 池不可能判空, 关闭方必在
-         *    其完成之后才收敛 - 而父任务的完成发布在程序序上晚于本次登记, 读到
-         *    前者的线程必已(经 happens-before)看到后者(论证见 is_idle)
+         *  - **外部线程**: 登记(seq_cst RMW)、闸门复查与关闭 CAS 同处 SC 全序 -
+         *    获准的提交先于关闭, 必被关闭方的提交快照看到. 预检拒绝已关闭闸门,
+         *    以免外部重试不断改变提交数, 使关闭方无法取得稳定快照
+         *  - **本池 worker(嵌套提交)**: discarding 直接拒绝, draining 消耗有限预算;
+         *    获准时单写者递增(见 add_owned), 不带 lock 前缀, 也不做闸门复查.
+         *    依据是父任务不变式: 嵌套提交发生在某个运行中任务的体内, 该任务的完成数
+         *    此刻尚未发布, 池不可能判空, 关闭方必在其完成之后才收敛 - 而父任务的完成
+         *    发布在程序序上晚于本次登记, 读到前者的线程必已(经 happens-before)看到
+         *    后者(论证见 is_idle)
          *
          * @param self 调用线程的 worker 号(self_worker())
          * @return 空 = 获准, 调用方随后发布节点并唤醒 worker; 非空 = submit_error
@@ -989,22 +1125,22 @@ namespace huxint::nexus {
         std::expected<void, submit_error> admit(std::size_t self, std::size_t k,
                                                 OnReject&& on_reject) noexcept {
             if (self != no_worker) {
-                // 关闭期的嵌套派生消耗有限预算(见 DRAIN_NESTED_BUDGET), 耗尽即拒
-                if (stopping_.load(std::memory_order_acquire) && !take_drain_budget(k))
-                    [[unlikely]] {
+                const auto g = gate_.load(std::memory_order_acquire);
+                if (g == gate_state::discarding ||
+                    (g == gate_state::draining && !take_drain_budget(k))) [[unlikely]] {
                     on_reject();
                     return std::unexpected(submit_error::stopped);
                 }
                 add_owned(cells_[self].submitted, k);
                 return {};
             }
-            if (stopping_.load(std::memory_order_acquire)) [[unlikely]] {
+            if (gate_.load(std::memory_order_acquire) != gate_state::open) [[unlikely]] {
                 on_reject();
                 return std::unexpected(submit_error::stopped);
             }
             const std::size_t cell = external_cell();
             cells_[cell].submitted.fetch_add(k, std::memory_order_seq_cst);
-            if (stopping_.load(std::memory_order_seq_cst)) [[unlikely]] {
+            if (gate_.load(std::memory_order_seq_cst) != gate_state::open) [[unlikely]] {
                 on_reject();
                 cells_[cell].completed.fetch_add(k, std::memory_order_seq_cst);
                 announce_idle();
@@ -1074,7 +1210,7 @@ namespace huxint::nexus {
             counter.store(counter.load(std::memory_order_relaxed) + k, std::memory_order_release);
         }
 
-        /// stopping 置位后 worker 的这批 k 个嵌套提交是否放行: 消耗有限预算
+        /// draining 期 worker 的这批 k 个嵌套提交是否放行: 消耗有限预算
         /// (DRAIN_NESTED_BUDGET), 耗尽即拒.
         /// 父任务直到 callable 析构结束才记为完成, 因此子任务发布期间池不能判空.
         [[nodiscard]]
@@ -1110,7 +1246,7 @@ namespace huxint::nexus {
                 n->next = spare;
             }
             if (!node_pool_->try_push(n)) {
-                destroy_batch(n);
+                delete_batch(n);
             }
         }
 
@@ -1215,6 +1351,7 @@ namespace huxint::nexus {
         }
 
         static constexpr int level_of(task_priority p) noexcept {
+            NEXUS_CONTRACT_ASSERT(!PRIORITY || std::to_underlying(p) < LEVELS);
             // 枚举 low..high 升序而层索引反向(高优先级层号小): 一行完成映射
             return PRIORITY ? LEVELS - 1 - static_cast<int>(std::to_underlying(p)) : 0;
         }
@@ -1258,28 +1395,20 @@ namespace huxint::nexus {
                 return nullptr;
             }
             node_t* rest = std::exchange(node->next, nullptr);
-            while (rest) {
-                node_t* next = rest->next;
-                const bool stored = cache.push(rest);
-                NEXUS_CONTRACT_ASSERT(stored);
-                static_cast<void>(stored);
-                rest = next;
-            }
+            cache.adopt(rest, NODE_BATCH - 1);
             return node;
         }
 
-        void destroy_batch(node_t* node) noexcept {
+        static void delete_batch(node_t* node) noexcept {
             while (node) {
                 node_t* next = node->next;
-                abandon(node);
+                delete node;
                 node = next;
             }
         }
 
-        /// 节点销毁的统一出口: 未执行过的节点仍持有闭包, 先以 run=false
-        /// 调用令其以取消语义终结结果通道(使等待方经错误通道观测
-        /// operation_cancelled 而非永久等待), 闭包随节点析构; 已执行或
-        /// 回收的空壳节点闭包已清空, 等价于直接销毁
+        /// 已入队节点的丢弃出口: 先以 run=false 调用令闭包完成取消收尾(终结结果通道、
+        /// 汇总计数或发出 cancelled 追踪事件), 再销毁节点
         void abandon(node_t* n) noexcept {
             if (n->body) {
                 n->body.consume(false);
@@ -1356,14 +1485,16 @@ namespace huxint::nexus {
                     if (spinning) {
                         const std::uint64_t prev =
                             idle_state_.fetch_sub(SPINNER_UNIT, std::memory_order_relaxed);
-                        // 最后一个自旋者带着活离场: 在此期间生产者的推送都因
-                        // "有自旋者"而免了唤醒, 若队列里还有剩余, 需由本线程
-                        // 接力唤醒一个睡眠者, 否则它们要等到本任务跑完才被认领.
-                        // 注销与复查之间隔一道 seq_cst 栅栏, 与 notify_wake 的
-                        // "push -> 栅栏 -> 读 idle_state_" 配对(同睡眠登记的论证)
-                        if (n && spinner_count(prev) == 1) {
+                        // 最后一个自旋者离场(无论取到活还是预算耗尽): 在其登记期间
+                        // 生产者的推送都因"有自旋者"而省略或扣减了唤醒名额, 若此刻有
+                        // 睡眠中的 worker 且队列仍有积压, 需接力唤醒之. 注销与复查之间
+                        // 隔一道 seq_cst 栅栏, 与 notify_wake 的生产者侧栅栏配对;
+                        // 无睡眠者时直接跳过全队列扫描
+                        if (spinner_count(prev) == 1) {
                             std::atomic_thread_fence(std::memory_order_seq_cst);
-                            wake_queued_workers();
+                            if (sleeper_count(idle_state_.load(std::memory_order_acquire)) != 0) {
+                                wake_queued_workers();
+                            }
                         }
                     }
                 }
@@ -1377,16 +1508,14 @@ namespace huxint::nexus {
                 // 置位方的写入必已先于本次 acquire 读可见, 下面两项检查看得到
                 const std::uint32_t g = wake_gen_.load(std::memory_order_acquire);
 
-                // 判据是 quitting_ 而非 stopping 位: 后者仅表示"拒绝新提交",
-                // 此时 drain 还要靠 worker 把队列消费干净. 若以它为退出判据,
-                // worker 会在 shutdown(drain) 的 wait() 期间集体离场, 而"已越过
-                // 拒绝检查"的在途提交随后才落队 -> pending 永不归零, wait() 悬挂
+                // 判据是 quitting_ 而非关闭闸门 gate_: draining 仅拒绝外部新提交,
+                // 还要靠 worker 把在途队列消费干净. 若以 gate_ 为退出判据, worker
+                // 会在 shutdown(drain) 的 wait() 期间提前离场, 令在途提交无人认领
                 if (quitting_.load(std::memory_order_acquire)) [[unlikely]] {
                     break;
                 }
-                // 睡前最后一搏用 try_acquire 而非只读的队列探测: 有活直接
-                // 拿走执行而非"看到却空手回去再来一轮", 全空才睡 - 免竞态
-                // 协议不变(代际已先读).
+                // 睡前终检使用 ExactSteal=true(跳过宽松预检并在窃取 CAS 竞争失败后
+                // 重试), 防止因单次窃取竞争失手而带着就绪任务入睡; 取到则就地执行.
                 //
                 // 睡眠登记与复查之间必须隔一道 seq_cst 栅栏(与 notify_wake
                 // 的生产者侧配对): 若复查错过刚 push 的活, 依全序本次登记
@@ -1396,7 +1525,7 @@ namespace huxint::nexus {
                 // "生产者见到自旋者便跳过唤醒"落在同一论证内
                 idle_state_.fetch_add(SLEEPER_UNIT, std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                if (node_t* m = try_acquire(idx, seed)) {
+                if (node_t* m = try_acquire<true>(idx, seed)) {
                     idle_state_.fetch_sub(SLEEPER_UNIT, std::memory_order_relaxed);
                     execute_node(m, idx);
                     continue;
@@ -1435,7 +1564,9 @@ namespace huxint::nexus {
         }
 
         /// 取一个任务: 自有本地(高->低) -> 全局分片(高->低) -> 窃取他人本地(FIFO)
-        /// worker 身份由调用方传入: worker_main 手上就有 idx, 免去 TLS 读
+        /// worker 身份由调用方传入: worker_main 手上就有 idx, 免去 TLS 读;
+        /// ExactSteal 仅在睡前终检启用, 热路径维持无栅栏预检与单次窃取尝试
+        template <bool ExactSteal = false>
         [[nodiscard]]
         node_t* try_acquire(std::size_t idx, std::uint32_t& seed) noexcept {
             auto& self = ctxs_[idx];
@@ -1480,7 +1611,7 @@ namespace huxint::nexus {
                 }
                 auto& victim = ctxs_[vi];
                 for (int lv = 0; lv < LEVELS; ++lv) {
-                    if (auto* n = victim.local[lv].steal()) {
+                    if (auto* n = victim.local[lv].template steal<ExactSteal>()) {
                         return n;
                     }
                 }
@@ -1527,12 +1658,12 @@ namespace huxint::nexus {
             }
         }
 
-        /// 排空全部未开始的任务, 并收敛与并发提交的竞争残留
+        /// 排空全部未开始的任务, 并收敛与并发在途提交的竞争窗口(仅 discard 使用)
         ///
-        /// stopping 置位后新提交必然被拒, 但"已越过拒绝检查"的在途提交仍可能
-        /// 稍后才落队. 若只扫一轮, 这类节点会滞留队列: pending 永不归零,
-        /// 之后一切 wait 都将悬挂. 故循环排空直至"队列空且计数归零"连续成立
-        /// 两轮. 发布方在看到排空者登记时推进空闲代际.
+        /// gate_ 置为 discarding 后新提交(含嵌套派生)均被拒, 但已越过闸门的在途
+        /// 外部提交可能稍后才发布到队列. 发布方见到 DISCARD_WAITER 时会推进空闲代际;
+        /// 一旦本轮未取到任何节点且 is_idle() 成立, 全部获准提交均已完结或丢弃,
+        /// 无需再做额外空转轮次
         void drop_all_queued() noexcept {
             // 排空期间挂在空闲代际上等在途工作: 登记为等待者, worker 才会通告
             const idle_waiter registered{*this};
@@ -1547,8 +1678,7 @@ namespace huxint::nexus {
                 cells_[cell].completed.fetch_add(1, std::memory_order_seq_cst);
             };
 
-            int quiet_rounds = 0;
-            while (quiet_rounds < 2) {
+            for (;;) {
                 const auto generation = idle_gen_.load(std::memory_order_acquire);
                 std::size_t got = 0;
                 for_each_active_global([&](gq_t& queue) {
@@ -1557,24 +1687,23 @@ namespace huxint::nexus {
                         ++got;
                     }
                 });
-                // 他人的 CL deque 只能经由 steal 清空
+                // 他人的 CL deque 只能经由 steal 清空; RetryOnContention=true 确保
+                // 不会因窃取 CAS 竞争失手而把非空队列当作空队列去睡眠等待
                 for (std::size_t i = 0; i < n_threads_; ++i) {
                     for (int lv = 0; lv < LEVELS; ++lv) {
-                        while (auto* n = ctxs_[i].local[lv].steal()) {
+                        while (auto* n = ctxs_[i].local[lv].template steal<true>()) {
                             account_drop(n);
                             ++got;
                         }
                     }
                 }
-                // 提交登记覆盖发布到队列之前的窗口; 嵌套派生由仍在途的父任务保护.
+                // 提交登记覆盖发布到队列之前的窗口; 运行中父任务未完时 is_idle() 为假.
                 if (got == 0 && is_idle()) {
                     bump_idle(); // 排空归零: 唤醒挂在 idle_gen_ 上的其他等待者
-                    ++quiet_rounds;
-                } else {
-                    quiet_rounds = 0;
-                    if (got == 0) {
-                        idle_gen_.wait(generation);
-                    }
+                    break;
+                }
+                if (got == 0) {
+                    idle_gen_.wait(generation);
                 }
             }
             idle_state_.fetch_and(~DISCARD_WAITER, std::memory_order_relaxed);
@@ -1583,24 +1712,24 @@ namespace huxint::nexus {
         void flush_freelists() noexcept {
             for (std::size_t i = 0; i < n_threads_; ++i) {
                 while (auto* n = ctxs_[i].cache.pop()) {
-                    abandon(n); // 缓存节点闭包已清空, 经统一出口仅为结构一致
+                    delete n;
                 }
             }
             for (std::size_t i = 0; i < EXTERNAL_CELLS; ++i) {
                 auto& cache = producer_caches_[i];
                 std::lock_guard lock{cache.lock};
                 while (auto* n = cache.nodes.pop()) {
-                    abandon(n);
+                    delete n;
                 }
             }
             while (auto* batch = node_pool_->try_pop()) {
-                destroy_batch(batch);
+                delete_batch(batch);
             }
         }
 
-        /// 提交闸门: 置位即拒绝新提交(worker 嵌套提交除外, 见 admit).
-        /// 与提交登记和空闲快照同处 seq_cst 全序, 保证在途提交被关闭方计入.
-        alignas(64) std::atomic<bool> stopping_{false};
+        /// 三态提交闸门: open 放行; draining 拒绝外部提交并限量放行嵌套派生;
+        /// discarding 拒绝一切提交. 与提交登记和空闲快照同处 seq_cst 全序
+        alignas(64) std::atomic<gate_state> gate_{gate_state::open};
         /// 唤醒代际. 取 32 位而非 64: libstdc++ 只对 4 字节对象直接用 futex,
         /// 更宽的类型退化为哈希代理等待池 - 代理下 notify_one 只能保守地
         /// 唤醒全部等待者(惊群), 且不同对象会在池中相互干扰
@@ -1615,15 +1744,14 @@ namespace huxint::nexus {
         /// 判定"是否需要进内核"; 与 worker 侧的"登记 -> 栅栏 -> 复查"构成
         /// 不丢唤醒协议, 详见 notify_wake 与 worker_main 的注释
         alignas(64) std::atomic<std::uint64_t> idle_state_{0};
-        /// worker 的退出判据. 与 stopping_ 分离: 后者一置位即
-        /// 拒绝新提交, 而 worker 必须继续消费到排空收敛之后才可离场
+        /// worker 的退出判据. 与关闭闸门 gate_ 分离: gate_ 一关闭即拒绝新提交,
+        /// 而 worker 必须继续消费到排空收敛之后才可离场
         alignas(64) std::atomic<bool> quitting_{false};
         alignas(64) std::atomic<std::uint64_t> id_seq_{0};
 
         /// 仅拆除路径使用; 与热路径原子量无共享行
         std::mutex shutdown_mtx_;
-        /// drain 期嵌套提交放行余额(见 DRAIN_NESTED_BUDGET), 仅 stopping
-        /// 置位后触碰
+        /// draining 期嵌套提交放行余额(见 DRAIN_NESTED_BUDGET), 仅 draining 期间触碰
         std::atomic<std::int64_t> drain_nested_budget_{DRAIN_NESTED_BUDGET};
 
         std::unique_ptr<worker_ctx_t[]> ctxs_;
@@ -1665,7 +1793,17 @@ namespace huxint::nexus {
     using pool = basic_pool<>;
 
     namespace detail {
+        template <typename Pool>
+        inline constexpr bool is_basic_pool_v = false;
+
+        template <auto... Flags>
+        inline constexpr bool is_basic_pool_v<basic_pool<Flags...>> = true;
+
         struct pool_access {
+            template <typename Pool, typename F>
+            static std::expected<void, submit_error> execute_raw(Pool& p, F&& f) {
+                return p.execute_raw(std::forward<F>(f));
+            }
             template <typename Pool, typename Rng, typename Make>
             static std::expected<void, submit_error> execute_each(Pool& p, Rng&& rng, Make&& make) {
                 return p.execute_each(std::forward<Rng>(rng), std::forward<Make>(make));

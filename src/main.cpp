@@ -1,5 +1,7 @@
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <nexus/nexus.hpp>
 #include <print>
 #include <string>
@@ -73,22 +75,47 @@ int main() {
 
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     log_task.request_stop(); // 请求取消日志任务
+    log_task.wait();
 
-    // 带优先级(callable 需 noexcept)
-    basic_pool<priority> prio_pool({.threads = 2});
-    prio_pool.execute(task_priority::low, []() noexcept { std::println("low-priority task"); });
-    prio_pool.execute(task_priority::high, []() noexcept { std::println("high-priority task"); });
+    // 带优先级(callable 需 noexcept): 单 worker 门闩使高低优先级同批排队, 顺序确定
+    basic_pool<priority> prio_pool({.threads = 1});
+    std::atomic<bool> prio_started{false};
+    std::atomic<bool> prio_open{false};
+    std::array<const char*, 2> prio_order{"", ""};
+    std::atomic<std::size_t> prio_idx{0};
+    prio_pool.execute([&]() noexcept {
+        prio_started.store(true, std::memory_order_release);
+        prio_started.notify_one();
+        prio_open.wait(false, std::memory_order_acquire);
+    });
+    prio_started.wait(false, std::memory_order_acquire);
+    prio_pool.execute(task_priority::low, [&]() noexcept {
+        prio_order[prio_idx.fetch_add(1, std::memory_order_relaxed)] = "low";
+    });
+    prio_pool.execute(task_priority::high, [&]() noexcept {
+        prio_order[prio_idx.fetch_add(1, std::memory_order_relaxed)] = "high";
+    });
+    prio_open.store(true, std::memory_order_release);
+    prio_open.notify_one();
     prio_pool.wait();
+    std::println("priority order: {}, {}", prio_order[0], prio_order[1]);
 
     // trace 钩子: 三阶段事件流(enqueue / begin / end)
+    std::atomic<int> ended{0};
+    std::atomic<std::uint64_t> last_id{0};
+    std::atomic<int> last_outcome{0};
     basic_pool<trace> traced(
         {.threads = 2,
-         .hooks = {.on_enqueue = {}, .on_begin = {}, .on_end = [](trace_event e) noexcept {
-                       std::println("[trace] task {} finished, outcome {}", e.id,
-                                    static_cast<int>(e.outcome));
+         .hooks = {.on_enqueue = {}, .on_begin = {}, .on_end = [&](trace_event e) noexcept {
+                       last_id.store(e.id, std::memory_order_relaxed);
+                       last_outcome.store(static_cast<int>(e.outcome), std::memory_order_relaxed);
+                       ended.fetch_add(1, std::memory_order_release);
                    }}});
     traced.execute([]() noexcept {});
     traced.wait();
+    std::println("[trace] ended: {}, task {} outcome {}", ended.load(std::memory_order_acquire),
+                 last_id.load(std::memory_order_relaxed),
+                 last_outcome.load(std::memory_order_relaxed));
 
     return 0;
 }

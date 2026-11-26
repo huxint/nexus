@@ -23,16 +23,16 @@ namespace huxint::nexus::detail {
      * 移交节点所有权, 此后队列可独占链接字段, 直至该节点出队.
      * 因此队列扩容的边际内存开销为零 - 节点本来就存在
      *
-     * **保序**
-     * 严格不变式: **环中元素恒早于溢出链中元素**
-     *  - 生产: 溢出链非空时一律追加到溢出链尾, 绝不插队回环
-     *  - 消费: 先排空环, 环空才动溢出链; 取一个的同时批量回填一批到环,
-     *    使后续 pop 重回无锁快路径. 回填的是溢出链头部(最老的), 不变式得以保持
-     *
-     * 唯一的乱序窗口来自无锁预检的固有竞争: 生产者读到"溢出链空"的瞬间它刚被填上,
-     * 于是该元素落进环, 排到了溢出链元素之前. 窗口仅存在于空与非空的切换点.
-     * 本池的顺序本就是 best-effort(本地 deque 是 LIFO, 优先级是分层扫描),
-     * 故此处的**强保证是"不丢, 不重"**, 顺序为最大努力
+     * **保序与所有权**
+     * 强保证为**精确一次所有权(不丢, 不重)**, 顺序为最大努力(best-effort FIFO):
+     *  - 生产: 观测到溢出链非空时追加到溢出链尾, 避免主动插队回环;
+     *  - 消费: 先排空环, 环空才取溢出链头, 并顺带从链头批量回填一批到环,
+     *    使后续 pop 重回无锁快路径.
+     * 存在两类良性重排窗口: (1) 生产者切换窗口 - 无锁预检读到溢出链为空的瞬间
+     * 并发生产者刚建立溢出链, 该元素落入环而排在链头之前; (2) 消费者回填窗口 -
+     * `pop_overflow_and_refill` 在返回链头首元素的同时将后续元素推入无锁环, 其他
+     * 消费者可先从环中取走回填元素, 或在计数归零后与新入环元素交错. 这与池整体
+     * 的 best-effort 调度语义一致(本地 deque 为 LIFO, 多分片与优先级均为近似序)
      *
      * **争用**
      * 链空时单节点的 push/pop 都走无锁环. 整批接链只改首尾指针,
@@ -74,7 +74,8 @@ namespace huxint::nexus::detail {
                 head_ = first;
             }
             tail_ = last;
-            overflow_size_.fetch_add(count, std::memory_order_release);
+            overflow_size_.store(overflow_size_.load(std::memory_order_relaxed) + count,
+                                 std::memory_order_release);
         }
 
         /// 出队; 空则返回 nullptr
@@ -147,7 +148,8 @@ namespace huxint::nexus::detail {
                 tail_ = nullptr;
             }
 
-            overflow_size_.fetch_sub(removed, std::memory_order_release);
+            overflow_size_.store(overflow_size_.load(std::memory_order_relaxed) - removed,
+                                 std::memory_order_release);
             return first;
         }
 

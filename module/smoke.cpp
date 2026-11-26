@@ -1,6 +1,6 @@
 // 模块冒烟测试: 证明 `import huxint.nexus;` 真能替代头文件引入
 //
-// 模式示例: 标准库头在前, import 在后(见 huxint::nexus.cppm 顶部"混用须知"); 下列为本文件所需
+// 模式示例: 标准库头在前, import 在后(见 module/nexus.cppm 顶部"混用须知"); 下列为本文件所需
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -33,7 +33,7 @@ int main() {
 
     // fire-and-forget(noexcept 强制)
     int hits = 0;
-    if (auto e = p.execute([&hits]() noexcept { ++hits; }); !e) {
+    if (huxint::nexus::submit_status e = p.execute([&hits]() noexcept { ++hits; }); !e) {
         return 1;
     }
 

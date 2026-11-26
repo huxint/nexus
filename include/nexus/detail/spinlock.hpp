@@ -1,5 +1,6 @@
 #pragma once
 #include "nexus/detail/cpu_relax.hpp"
+#include <algorithm>
 #include <atomic>
 
 namespace huxint::nexus::detail {
@@ -11,15 +12,15 @@ namespace huxint::nexus::detail {
     class spinlock {
     public:
         void lock() noexcept {
-            int spins = 0;
+            int delay = 1;
             // 纯指数退避重试, 刻意不做 test-and-test-and-set: 只读等待会让全部
             // 等待者在解锁瞬间同时冲上来抢同一行(惊群), 而错开的退避把重试摊开
             // 在时间上. 实测 16 线程猛灌溢出链(queue_cap<64>)时本形态快约 50%
             while (flag_.test_and_set(std::memory_order_acquire)) {
-                for (int i = 0; i < (1 << (spins < 8 ? spins : 8)); ++i) {
+                for (int i = 0; i < delay; ++i) {
                     cpu_relax();
                 }
-                ++spins;
+                delay = std::min(delay * 2, 256);
             }
         }
 

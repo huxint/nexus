@@ -7,7 +7,9 @@
 // sender/receiver 算法组合(then / when_all / split / bulk ...), 代价是
 // 依赖与 sync_wait 的重抛语义(本库组合子经 expected 报错, 不抛)
 #include "nexus/pool.hpp"
+#include "nexus/task.hpp"
 #include <stdexec/execution.hpp>
+#include <concepts>
 #include <exception>
 #include <memory>
 #include <new>
@@ -17,33 +19,50 @@
 namespace huxint::nexus::ex {
 
     template <typename Pool>
+        requires detail::is_basic_pool_v<Pool>
     class pool_scheduler;
 
     namespace exd {
 
         /// connect 产物: start() 把完成工作投递到池. op state 由消费者按
-        /// sender/receiver 协议持有至完成信号发出, 闭包捕获 this 依赖此约定
+        /// sender/receiver 协议原地持有至完成信号发出, 闭包捕获 this 依赖此约定
         template <typename Pool, typename Receiver>
         class schedule_op {
         public:
-            schedule_op(Pool* p, Receiver&& rcvr) noexcept(
-                std::is_nothrow_move_constructible_v<Receiver>)
-                : pool_(p), rcvr_(std::move(rcvr)) {}
+            template <typename R>
+                requires std::constructible_from<Receiver, R&&>
+            schedule_op(Pool* p, R&& rcvr) noexcept(
+                std::is_nothrow_constructible_v<Receiver, R&&>)
+                : pool_(p), rcvr_(std::forward<R>(rcvr)) {}
+
+            schedule_op(const schedule_op&) = delete;
+            schedule_op& operator=(const schedule_op&) = delete;
+            schedule_op(schedule_op&&) = delete;
+            schedule_op& operator=(schedule_op&&) = delete;
 
             void start() & noexcept {
-                auto* self = this;
-                // receiver 的完成操作按 P2300 为 noexcept(stdexec 静态断言之),
-                // 故闭包天然满足 execute 的 noexcept 要求
-                auto ok = pool_->execute(
-                    [self]() noexcept { stdexec::set_value(std::move(self->rcvr_)); });
+                if (stdexec::get_stop_token(stdexec::get_env(rcvr_)).stop_requested()) {
+                    stdexec::set_stopped(std::move(rcvr_));
+                    return;
+                }
+                // receiver 的完成操作按 P2300 为 noexcept(stdexec 静态断言之);
+                // 经 execute_raw 感知 shutdown(discard) 丢弃, 并在开跑前复查停止请求
+                auto ok = detail::pool_access::execute_raw(*pool_, [this](bool run) noexcept {
+                    if (!run ||
+                        stdexec::get_stop_token(stdexec::get_env(rcvr_)).stop_requested()) {
+                        stdexec::set_stopped(std::move(rcvr_));
+                    } else {
+                        stdexec::set_value(std::move(rcvr_));
+                    }
+                });
                 if (ok) {
                     return;
                 }
-                // 提交被拒不等于完成: 池已关闭报停止, 分配失败经错误通道报告
+                // 提交被拒不等于完成: 池已关闭报停止, 分配失败经共享错误指针报告
                 if (ok.error() == submit_error::stopped) {
                     stdexec::set_stopped(std::move(rcvr_));
                 } else {
-                    stdexec::set_error(std::move(rcvr_), std::make_exception_ptr(std::bad_alloc{}));
+                    stdexec::set_error(std::move(rcvr_), detail::shared_error<std::bad_alloc>());
                 }
             }
 
@@ -65,8 +84,10 @@ namespace huxint::nexus::ex {
             explicit schedule_sender(Pool& p) noexcept : pool_(std::addressof(p)) {}
 
             template <typename Receiver>
+                requires std::constructible_from<std::decay_t<Receiver>, Receiver&&>
             friend auto tag_invoke(stdexec::connect_t, const schedule_sender& self,
-                                   Receiver&& rcvr) {
+                                   Receiver&& rcvr) noexcept(
+                std::is_nothrow_constructible_v<std::decay_t<Receiver>, Receiver&&>) {
                 return schedule_op<Pool, std::decay_t<Receiver>>{self.pool_,
                                                                  std::forward<Receiver>(rcvr)};
             }
@@ -93,6 +114,7 @@ namespace huxint::nexus::ex {
      * 仅 sender 需要 sender_concept 别名
      */
     template <typename Pool>
+        requires detail::is_basic_pool_v<Pool>
     class pool_scheduler {
     public:
         explicit pool_scheduler(Pool& p) noexcept : pool_(std::addressof(p)) {}
@@ -113,6 +135,7 @@ namespace huxint::nexus::ex {
 
     /// 池 -> scheduler 的适配入口(独立自由函数, 避免 pool.hpp 反向依赖)
     template <typename Pool>
+        requires detail::is_basic_pool_v<Pool>
     [[nodiscard]]
     pool_scheduler<Pool> as_scheduler(Pool& p) noexcept {
         return pool_scheduler<Pool>{p};

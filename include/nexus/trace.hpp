@@ -1,5 +1,6 @@
 #pragma once
 #include "nexus/tags.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 
@@ -32,12 +33,12 @@ namespace huxint::nexus {
     /// 提交线程上). 具名化以免各处手写 reinterpret 风格的 -1 转换
     inline constexpr std::size_t no_worker = SIZE_MAX;
 
-    /// 调试钩子槽位. 签名中的 noexcept 使"钩子抛异常"直接编译失败,
-    /// 与库的零 throw 契约自洽. 用户义务: 线程安全, 执行迅速
+    /// 调试钩子槽位. 签名中的 const noexcept 使"钩子抛异常"或有状态可变调用直接编译失败,
+    /// 与库的零 throw 及多线程并发调用契约自洽. 用户义务: 线程安全, 执行迅速
     struct trace_hooks {
-        std::move_only_function<void(trace_event) noexcept> on_enqueue;
-        std::move_only_function<void(trace_event) noexcept> on_begin;
-        std::move_only_function<void(trace_event) noexcept> on_end;
+        std::move_only_function<void(trace_event) const noexcept> on_enqueue;
+        std::move_only_function<void(trace_event) const noexcept> on_begin;
+        std::move_only_function<void(trace_event) const noexcept> on_end;
     };
 
 } // namespace huxint::nexus

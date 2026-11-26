@@ -10,6 +10,7 @@
 #include <functional>
 #include <generator>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -62,8 +63,9 @@ namespace huxint::nexus {
      * 顺序严格一致. 本池 worker 上的取回是帮助式的(边等边执行排队任务), 嵌套使用
      * 不会因 worker 全部阻塞而死锁
      *
-     * 单趟(input_range)语义: 结果值恰好可取一次. 迭代面经 `std::generator`
-     * 实现, `results()` 亦可独立消费并直接组合 ranges 管道
+     * 单趟(input_range)语义: 结果值恰好可取一次. `begin()` 经零分配迭代器直接
+     * 拉取结果(免协程帧堆分配), `results()` 产出 `std::generator` 以便利组合
+     * ranges 管道; `begin()` / `results()` / `run()` 共享同一单趟游标
      *
      * 生命周期: 析构阻塞至全部已提交任务完成 - 任务闭包持有 `f` 与(可能的)
      * 元素指针, 二者的有效性由本视图存续保证. 底层区间须比本视图更长寿.
@@ -86,9 +88,86 @@ namespace huxint::nexus {
         /// 迭代产出的元素类型
         using value_type = std::expected<result_type, std::exception_ptr>;
 
-        /// 迭代面经 std::generator 实现(见 results). generator 的迭代器类型
-        /// 是实现定义细节(无公开嵌套名), 经 decltype 于 begin 取回
-        using iterator = decltype(std::declval<std::generator<value_type>&>().begin());
+        /// 零分配单趟输入迭代器: 栈上缓存当前元素, 免去协程帧分配
+        class iterator {
+        public:
+            using iterator_concept = std::input_iterator_tag;
+            using value_type = parallel_view::value_type;
+            using difference_type = std::ptrdiff_t;
+
+            iterator() = default;
+
+            iterator(const iterator&) = delete;
+            iterator& operator=(const iterator&) = delete;
+
+            iterator(iterator&& other) noexcept(
+                std::is_nothrow_move_constructible_v<value_type>)
+                : view_(std::exchange(other.view_, nullptr)),
+                  current_(std::move(other.current_)) {
+                other.current_.reset();
+            }
+
+            iterator& operator=(iterator&& other) noexcept(
+                std::is_nothrow_move_constructible_v<value_type>) {
+                if (this != std::addressof(other)) {
+                    view_ = std::exchange(other.view_, nullptr);
+                    current_.reset();
+                    if (other.current_) {
+                        current_.emplace(std::move(*other.current_));
+                        other.current_.reset();
+                    }
+                }
+                return *this;
+            }
+
+            [[nodiscard]]
+            value_type& operator*() const noexcept {
+                return *current_;
+            }
+
+            [[nodiscard]]
+            value_type* operator->() const noexcept {
+                return std::addressof(*current_);
+            }
+
+            iterator& operator++() noexcept {
+                advance();
+                return *this;
+            }
+
+            void operator++(int) noexcept {
+                ++*this;
+            }
+
+            [[nodiscard]]
+            friend bool operator==(const iterator& it, std::default_sentinel_t) noexcept {
+                return it.view_ == nullptr;
+            }
+
+        private:
+            friend class parallel_view;
+
+            explicit iterator(parallel_view& v) noexcept : view_(std::addressof(v)) {
+                advance();
+            }
+
+            void advance() noexcept {
+                current_.reset();
+                if (view_->next_ >= view_->count()) {
+                    view_ = nullptr;
+                    return;
+                }
+                const auto idx = view_->next_++;
+                try {
+                    current_.emplace(view_->fetch(idx));
+                } catch (...) {
+                    current_.emplace(std::unexpected(std::current_exception()));
+                }
+            }
+
+            parallel_view* view_ = nullptr;
+            mutable std::optional<value_type> current_{};
+        };
 
         parallel_view(Pool& p, V range, F fn)
             : pool_(std::addressof(p)), range_(std::move(range)), fn_(std::move(fn)) {}
@@ -111,7 +190,7 @@ namespace huxint::nexus {
         }
 
         /// 结果流: 触发整批提交(幂等)后按原始顺序逐个阻塞取回. 单趟 -
-        /// 首次调用产出全部结果, 后续调用(含 begin 的二次进入)产出空流,
+        /// 首次调用产出剩余结果, 后续调用(含 begin / run 之后进入)产出空流,
         /// 重入不会重放任务. 附带收益: 可直接接 ranges 管道,
         /// 如 `v.results() | std::views::take(3)`
         std::generator<value_type> results() {
@@ -119,17 +198,20 @@ namespace huxint::nexus {
             if (std::exchange(iter_began_, true)) {
                 co_return; // 单趟: 已开始的流不再重放
             }
-            for (std::size_t i = 0; i < count(); ++i) {
-                co_yield fetch(i);
+            while (next_ < count()) {
+                co_yield fetch(next_++);
             }
         }
 
-        /// 触发整批提交(幂等), 返回首元素迭代器. begin() 即预取首个
-        /// 结果(generator 首次 begin 恢复协程至首个 co_yield)
+        /// 触发整批提交(幂等), 返回首元素迭代器(预取首个结果).
+        /// 若流已开始或无结果可取, 返回尾后空迭代器
         [[nodiscard]]
-        iterator begin() {
-            gen_.emplace(results());
-            return gen_->begin();
+        iterator begin() noexcept {
+            launch();
+            if (std::exchange(iter_began_, true) || next_ >= count()) {
+                return iterator{};
+            }
+            return iterator{*this};
         }
 
         [[nodiscard]]
@@ -137,13 +219,14 @@ namespace huxint::nexus {
             return {};
         }
 
-        /// 整批提交并阻塞至全部完成, 丢弃结果值
-        /// @return 首个错误(提交失败或任务体异常); 全部成功则为空
-        std::expected<void, std::exception_ptr> run() {
+        /// 整批提交并阻塞排空剩余未取回元素, 丢弃结果值
+        /// @return 剩余元素中的首个错误(提交失败或任务体异常); 全部成功或已排空则为空
+        std::expected<void, std::exception_ptr> run() noexcept {
             launch();
+            iter_began_ = true;
             std::exception_ptr first;
-            for (std::size_t i = 0; i < count(); ++i) {
-                if (auto r = fetch(i); !r && !first) {
+            while (next_ < count()) {
+                if (auto r = fetch(next_++); !r && !first) {
                     first = r.error();
                 }
             }
@@ -175,7 +258,7 @@ namespace huxint::nexus {
             return slots_.size() + (fatal_ ? 1u : 0u);
         }
 
-        void launch() {
+        void launch() noexcept {
             if (launched_) {
                 return;
             }
@@ -216,19 +299,15 @@ namespace huxint::nexus {
                 *pool_, [&] { return t.ready(); }, [&] { t.wait(); });
         }
 
-        /// 阻塞取回第 i 个结果
+        /// 阻塞取回第 i 个结果(task::get 自身 noexcept, 已覆盖结果搬运异常)
         [[nodiscard]]
-        value_type fetch(std::size_t i) {
+        value_type fetch(std::size_t i) noexcept {
             if (i >= slots_.size()) {
                 return std::unexpected(fatal_); // 哨兵位: 仅整批失败时可达(见 count)
             }
             auto& t = slots_[i];
             await(t);
-            try {
-                return t.get();
-            } catch (...) { // 结果类型的移动构造可能抛
-                return std::unexpected(std::current_exception());
-            }
+            return t.get();
         }
 
         Pool* pool_;
@@ -236,11 +315,9 @@ namespace huxint::nexus {
         F fn_;
         std::vector<task<result_type>> slots_;
         std::exception_ptr fatal_; ///< 整批性失败(提交期); 空 = 无
-        /// begin() 委托的生成器. 单趟: begin 重新 emplace, 旧生成器销毁即
-        /// 弃流(已提交任务不受影响, 由 slots_ 与析构等待兜底)
-        std::optional<std::generator<value_type>> gen_{};
+        std::size_t next_ = 0;     ///< 单趟游标: begin / results / run 共享消费进度
         bool launched_ = false;
-        bool iter_began_ = false; ///< 单趟: results/begin 只发一次真流
+        bool iter_began_ = false;  ///< 单趟: results / begin / run 只开启一次消费流
     };
 
     /**
@@ -465,14 +542,23 @@ namespace huxint::nexus {
         template <typename R>
         using chunked_of = std::ranges::chunk_view<std::views::all_t<R&&>>;
 
-        /// 回调可见的块边界保持稳定: grain == 0 时块大小取池线程数.
+        /// 回调可见的块边界保持稳定: grain == 0 时块大小取池线程数, 上界钳至差值类型极值.
         template <typename Pool, typename R>
         [[nodiscard]]
         chunked_of<R> chunked(const Pool& p, R&& range, std::size_t grain) {
-            const auto size = grain != 0 ? grain : p.thread_count();
-            return chunked_of<R>{
-                std::views::all(std::forward<R>(range)),
-                static_cast<std::ranges::range_difference_t<std::views::all_t<R&&>>>(size)};
+            using diff_t = std::ranges::range_difference_t<std::views::all_t<R&&>>;
+            const auto raw = grain != 0 ? grain : p.thread_count();
+            const auto size = [&] {
+                if constexpr (std::numeric_limits<diff_t>::is_specialized &&
+                              sizeof(diff_t) <= sizeof(std::size_t)) {
+                    constexpr auto max_grain =
+                        static_cast<std::size_t>(std::numeric_limits<diff_t>::max());
+                    return static_cast<diff_t>(std::min(raw, max_grain));
+                } else {
+                    return static_cast<diff_t>(raw);
+                }
+            }();
+            return chunked_of<R>{std::views::all(std::forward<R>(range)), size};
         }
 
     } // namespace detail
@@ -511,7 +597,11 @@ namespace huxint::nexus {
     [[nodiscard]]
     std::expected<void, std::exception_ptr> parallel_for_chunked(Pool& p, R&& range, F fn,
                                                                  std::size_t grain = 0) {
-        return detail::for_chunks(p, detail::chunked(p, std::forward<R>(range), grain), fn);
+        try {
+            return detail::for_chunks(p, detail::chunked(p, std::forward<R>(range), grain), fn);
+        } catch (...) {
+            return std::unexpected(std::current_exception());
+        }
     }
 
 } // namespace huxint::nexus

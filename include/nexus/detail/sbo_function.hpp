@@ -1,6 +1,7 @@
 #pragma once
 #include <concepts>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -52,11 +53,12 @@ namespace huxint::nexus::detail {
         static const vtable* inplace_vt() noexcept {
             static const vtable vt{
                 [](std::byte* s, Args... args) -> R {
-                    return (*std::launder(reinterpret_cast<FD*>(s)))(std::forward<Args>(args)...);
+                    return std::invoke_r<R>(*std::launder(reinterpret_cast<FD*>(s)),
+                                            std::forward<Args>(args)...);
                 },
                 [](std::byte* s, Args... args) -> R {
                     const destroy_on_exit<FD> guard{std::launder(reinterpret_cast<FD*>(s))};
-                    return (*guard.f)(std::forward<Args>(args)...);
+                    return std::invoke_r<R>(*guard.f, std::forward<Args>(args)...);
                 },
                 [](std::byte* s) noexcept {
                     std::destroy_at(std::launder(reinterpret_cast<FD*>(s)));
@@ -69,11 +71,12 @@ namespace huxint::nexus::detail {
         static const vtable* heap_vt() noexcept {
             static const vtable vt{
                 [](std::byte* s, Args... args) -> R {
-                    return (**std::launder(reinterpret_cast<FD**>(s)))(std::forward<Args>(args)...);
+                    return std::invoke_r<R>(**std::launder(reinterpret_cast<FD**>(s)),
+                                            std::forward<Args>(args)...);
                 },
                 [](std::byte* s, Args... args) -> R {
                     const std::unique_ptr<FD> owned{*std::launder(reinterpret_cast<FD**>(s))};
-                    return (*owned)(std::forward<Args>(args)...);
+                    return std::invoke_r<R>(*owned, std::forward<Args>(args)...);
                 },
                 [](std::byte* s) noexcept { delete *std::launder(reinterpret_cast<FD**>(s)); },
             };
