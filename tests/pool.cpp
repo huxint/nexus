@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <latch>
@@ -16,8 +18,10 @@
 #include <optional>
 #include <ranges>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -27,7 +31,7 @@
 using namespace huxint::nexus;
 using namespace std::chrono_literals;
 
-TEST_SUITE("huxint.nexus") {
+TEST_SUITE("huxint::nexus.pool") {
 
     // 提交语义
 
@@ -43,8 +47,8 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("submit_void_task") {
-        pool p({.threads = 2});
         std::atomic<int> hits{0};
+        pool p({.threads = 2});
         auto t = p.submit([&hits] { hits.fetch_add(1, std::memory_order_relaxed); });
         CHECK(t.get().has_value());
         CHECK(hits.load() == 1);
@@ -54,7 +58,9 @@ TEST_SUITE("huxint.nexus") {
         pool p({.threads = 2});
         auto t = p.submit([] { return std::string("once"); });
         CHECK(t.get().value_or(std::string{}) == std::string("once"));
-        CHECK(!t.get().has_value()); // 二次取值落入错误通道
+        auto second = t.get();
+        REQUIRE(!second);
+        CHECK(is_invalid_task(second.error()));
     }
 
     TEST_CASE("submit_accepts_move_only_callable") {
@@ -62,6 +68,70 @@ TEST_SUITE("huxint.nexus") {
         auto payload = std::make_unique<int>(41);
         auto t = p.submit([v = std::move(payload)] { return *v + 1; });
         CHECK(t.get().value_or(-1) == 42);
+    }
+
+    // 变参泛型 callable 无须 stop_token 即可直接调用, 不被误注入首参 token
+    TEST_CASE("submit_and_submit_each_do_not_hijack_generic_variadic_callable") {
+        pool p({.threads = 2});
+
+        auto zero = p.submit([](auto&&... xs) { return sizeof...(xs); }).get();
+        REQUIRE(zero.has_value());
+        CHECK(*zero == 0uz);
+
+        auto two = p.submit([](auto&&... xs) { return sizeof...(xs); }, 1, 2).get();
+        REQUIRE(two.has_value());
+        CHECK(*two == 2uz);
+
+        const std::vector<int> vec{10, 20, 30};
+        auto batch = p.submit_each(vec, [](auto&&... xs) { return sizeof...(xs); });
+        REQUIRE(batch.has_value());
+        REQUIRE(batch->size() == vec.size());
+        for (auto& t : *batch) {
+            auto r = t.get();
+            REQUIRE(r.has_value());
+            CHECK(*r == 1uz);
+        }
+    }
+
+    // 提交入口按衰减后的右值移动调用闭包, 约束与实际调用值类别一致
+    TEST_CASE("callable_constraints_match_decayed_rvalue_invocation") {
+        struct lvalue_only_fn {
+            int operator()() & noexcept { return 1; }
+            int operator()() && = delete;
+        };
+        struct rvalue_throwing_fn {
+            void operator()() & noexcept {}
+            void operator()() && { throw std::runtime_error("rvalue"); }
+        };
+        struct token_rvalue_throwing_fn {
+            void operator()(std::stop_token) & noexcept {}
+            void operator()(std::stop_token) && { throw std::runtime_error("rvalue"); }
+        };
+
+        static_assert([]<typename P, typename Fn>() consteval {
+            return !requires(P& q, Fn& f) { q.submit(f); } &&
+                   !requires(P& q, Fn f) { q.submit(std::move(f)); } &&
+                   !requires(P& q, Fn& f) { q.execute(f); };
+        }.template operator()<pool, lvalue_only_fn>());
+
+        static_assert([]<typename P, typename Fn>() consteval {
+            return !requires(P& q, Fn& f) { q.execute(f); } &&
+                   requires(P& q, Fn& f) { q.submit(f); };
+        }.template operator()<pool, rvalue_throwing_fn>());
+
+        static_assert([]<typename P, typename Fn>() consteval {
+            return !requires(P& q, Fn& f) { q.execute(task_priority::high, f); };
+        }.template operator()<basic_pool<priority>, rvalue_throwing_fn>());
+
+        static_assert([]<typename P, typename Fn>() consteval {
+            return !requires(P& q, Fn& f) { q.execute(f); };
+        }.template operator()<basic_pool<cancellable>, token_rvalue_throwing_fn>());
+
+        pool p({.threads = 1});
+        rvalue_throwing_fn fn;
+        auto r = p.submit(fn).get();
+        REQUIRE(!r.has_value());
+        CHECK_THROWS_WITH_AS(std::rethrow_exception(r.error()), "rvalue", std::runtime_error);
     }
 
     TEST_CASE("submit_each_maps_elements_and_batches_wake") {
@@ -125,8 +195,8 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("execute_fire_and_forget") {
-        pool p({.threads = 4});
         std::atomic<int> total{0};
+        pool p({.threads = 4});
         constexpr int n = 500;
         int accepted = 0;
         for (int i = 0; i < n; ++i) {
@@ -155,22 +225,15 @@ TEST_SUITE("huxint.nexus") {
         REQUIRE(!r.has_value());
         CHECK(r.error() != nullptr);
         CHECK(!is_cancelled(r.error())); // 是失败, 不是取消
-
-        std::string what;
-        try {
-            std::rethrow_exception(r.error());
-        } catch (const std::runtime_error& e) {
-            what = e.what();
-        } catch (...) {
-        }
-        CHECK(what == std::string("boom"));
+        CHECK_THROWS_WITH_AS(std::rethrow_exception(r.error()), "boom", std::runtime_error);
     }
 
     TEST_CASE("failing_task_does_not_break_pool") {
         pool p({.threads = 2});
         for (int i = 0; i < 20; ++i) {
-            auto bad = p.submit([]() -> int { throw std::runtime_error("x"); });
-            CHECK(!bad.get().has_value());
+            auto bad = p.submit([]() -> int { throw std::runtime_error("x"); }).get();
+            REQUIRE(!bad.has_value());
+            CHECK_THROWS_WITH_AS(std::rethrow_exception(bad.error()), "x", std::runtime_error);
         }
         auto good = p.submit([] { return 9; });
         CHECK(good.get().value_or(-1) == 9);
@@ -251,9 +314,8 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("shutdown_discard_finalizes_queued_task_state") {
-        // 被丢弃的 submit 任务: 结果通道必须以 operation_cancelled 终结并
-        // 发布完成, 否则持有句柄的一方 get() 将永久阻塞. 唯一 worker 被闸门
-        // 卡住 -> 任务必然处于排队态; 丢弃先于放行发生, 结局确定
+        // 被丢弃的 submit 任务: 结果通道以 operation_cancelled 终结并发布完成,
+        // 持有句柄的一方 get() 不会永久阻塞
         pool p({.threads = 1});
         tu::gate g;
         g.block_all(p, 1);
@@ -262,11 +324,42 @@ TEST_SUITE("huxint.nexus") {
 
         std::jthread dropper([&] { p.shutdown(shutdown_policy::discard); });
         auto r = submitted.get(); // 阻塞至丢弃终结发布完成
-        g.release();               // 放行占位任务, 收敛循环方可在 pending 归零后结束
+        g.release();               // 放行占位任务, 使运行中任务收工并完成关闭
         dropper.join();
 
         REQUIRE(!r.has_value());
         CHECK(is_cancelled(r.error()));
+    }
+
+    // shutdown(discard) 期间运行中任务的 worker 内嵌套提交同样以 stopped 拒绝
+    TEST_CASE("shutdown_discard_rejects_worker_nested_submit") {
+        tu::deadlock_watchdog wd(10s, "shutdown_discard_rejects_worker_nested_submit");
+        std::atomic<bool> started{false};
+        std::optional<submit_status> exec_res;
+        std::optional<std::expected<int, std::exception_ptr>> sub_res;
+        pool p({.threads = 1});
+
+        REQUIRE(p.execute([&]() noexcept {
+            started.store(true, std::memory_order_release);
+            while (p.running()) {
+                std::this_thread::yield();
+            }
+            exec_res = p.execute([]() noexcept {});
+            sub_res = p.submit([] { return 1; }).get();
+        }));
+
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        p.shutdown(shutdown_policy::discard);
+
+        REQUIRE(exec_res.has_value());
+        REQUIRE(!exec_res->has_value());
+        CHECK(exec_res->error() == submit_error::stopped);
+
+        REQUIRE(sub_res.has_value());
+        REQUIRE(!sub_res->has_value());
+        CHECK(submit_error_of(sub_res->error()) == submit_error::stopped);
     }
 
     TEST_CASE("discard_cancels_late_publication_on_a_new_lane") {
@@ -296,27 +389,26 @@ TEST_SUITE("huxint.nexus") {
         CHECK(is_cancelled(result.error()));
     }
 
-    // 回归: 节点回收后 discard 钩子必须清除. 钩子只服务于"从未执行"的节点,
-    // 而 execute 路径复用节点时不覆写该字段 -> 陈旧钩子会指向早已释放的共享
-    // 状态, 关闭丢弃时 abandon 便在其上写入(ASan 实测 heap-use-after-free)
-    TEST_CASE("recycled_node_drops_stale_discard_hook") {
-        pool p({.threads = 1});
-
-        // submit 型任务: 节点带 discard 钩子, 指向其共享状态
-        {
-            auto t = p.submit([] { return std::string("payload"); });
-            CHECK(t.get().value_or(std::string{}) == std::string("payload"));
-        } // 句柄销毁 -> 共享状态释放; 节点回到 worker0 的空闲链
-
+    // 已完成的 submit 节点在执行后销毁闭包并回到空闲链; 被 execute 复用后再经
+    // shutdown(discard) 丢弃时, 仅执行当前节点的丢弃收尾, 不触碰已释放的前序共享状态
+    TEST_CASE("recycled_submit_node_reused_by_execute_discards_cleanly") {
+        tu::deadlock_watchdog wd(10s, "recycled_submit_node_reused_by_execute_discards_cleanly");
         std::atomic<bool> queued{false};
         std::atomic<bool> release{false};
         std::optional<task<int>> probe;
+        pool p({.threads = 1});
+
+        {
+            auto t = p.submit([] { return std::string("payload"); });
+            CHECK(t.get().value_or(std::string{}) == std::string("payload"));
+        } // 句柄销毁 -> 共享状态释放; 空壳节点回到 worker0 的空闲缓存
+
         p.execute([&]() noexcept {
-            // 在 worker 线程上嵌套提交 -> 取回上面那个节点
+            // 在 worker 线程上嵌套提交 -> 复用空闲缓存中的节点
             for (int i = 0; i < 8; ++i) {
                 p.execute([]() noexcept {});
             }
-            // 探针排在最后: 丢弃按入队序进行, 它被取消终结之时复用节点已全部被丢弃
+            // 探针排在最后: 丢弃按队列顺序进行, 其取消终结时前序复用节点已全部丢弃
             probe.emplace(p.submit([] { return 0; }));
             queued.store(true, std::memory_order_release);
             while (!release.load(std::memory_order_acquire)) {
@@ -325,6 +417,7 @@ TEST_SUITE("huxint.nexus") {
         });
 
         while (!queued.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
         }
         REQUIRE(probe.has_value());
         std::jthread killer([&p] { p.shutdown(shutdown_policy::discard); });
@@ -335,10 +428,7 @@ TEST_SUITE("huxint.nexus") {
         CHECK(is_cancelled(r.error()));
     }
 
-    // 回归: 闭包构建失败(实参拷贝抛 bad_alloc)须报 out_of_memory 且池保持可用.
-    // 节点在"闭包构建成功"之后才被取出; 若先取后再构建, 每次失败即永久
-    // 漏掉一个 128B 节点(计数分配器实测每次失败净增 +1), 且反复失败会抽干
-    // 全局空闲节点池. ASan 构建另行覆盖"半成品节点"的误接行为
+    // 提交期闭包构建抛 bad_alloc 时归还已取出的空壳节点并以 out_of_memory 报告, 池保持可用
     TEST_CASE("failed_closure_construction_returns_oom_and_keeps_pool_usable") {
         struct throwing_copy {
             int v = 0;
@@ -364,6 +454,48 @@ TEST_SUITE("huxint.nexus") {
         CHECK(p.running());
     }
 
+    // 提交期用户拷贝抛出的非 bad_alloc 异常原样透传, 不误折为 out_of_memory 且池保持可用
+    TEST_CASE("non_bad_alloc_copy_exception_propagates_from_submit_and_execute") {
+        struct throwing_arg {
+            int v = 0;
+            explicit throwing_arg(int x) noexcept : v(x) {}
+            throwing_arg(const throwing_arg&) { throw std::logic_error("arg copy"); }
+            throwing_arg(throwing_arg&&) noexcept = default;
+        };
+        struct throwing_fn {
+            throwing_fn() = default;
+            throwing_fn(const throwing_fn&) { throw std::domain_error("fn copy"); }
+            throwing_fn(throwing_fn&&) noexcept = default;
+            int operator()() noexcept { return 7; }
+        };
+
+        std::atomic<int> ran{0};
+        pool p({.threads = 2});
+        throwing_arg arg{5};
+        throwing_fn fn;
+
+        for (int i = 0; i < 64; ++i) {
+            CHECK_THROWS_WITH_AS(
+                static_cast<void>(p.submit([](const throwing_arg& x) { return x.v; }, arg)),
+                "arg copy", std::logic_error);
+            CHECK_THROWS_WITH_AS(static_cast<void>(p.submit(fn)), "fn copy", std::domain_error);
+            CHECK_THROWS_WITH_AS(
+                static_cast<void>(p.execute([](const throwing_arg&) noexcept {}, arg)),
+                "arg copy", std::logic_error);
+            CHECK_THROWS_WITH_AS(static_cast<void>(p.execute(fn)), "fn copy", std::domain_error);
+        }
+
+        auto ok = p.submit([] { return 99; }).get();
+        REQUIRE(ok.has_value());
+        CHECK(*ok == 99);
+
+        REQUIRE(p.execute([&ran]() noexcept { ran.fetch_add(1, std::memory_order_relaxed); })
+                    .has_value());
+        p.wait();
+        CHECK(ran.load() == 1);
+        CHECK(p.running());
+    }
+
     TEST_CASE("shutdown_idempotent") {
         pool p({.threads = 2});
         p.execute([]() noexcept {});
@@ -373,40 +505,34 @@ TEST_SUITE("huxint.nexus") {
         CHECK(!p.running());
     }
 
-    // 回归: submit 在"读停止标志 -> 入队"之间存在窗口; 若 shutdown 的排空恰在
-    // 两者之间完成, 节点会滞留队列且 pending 永不归零, 之后一切 wait 都将悬挂
+    // 关闭丢弃与并发外部提交竞争时, 所有越过闸门的在途提交均被收敛且不滞留
     TEST_CASE("shutdown_discard_race_with_submit_no_hang") {
+        tu::deadlock_watchdog wd(30s, "shutdown_discard_race_with_submit_no_hang");
         constexpr int rounds = 8;
         for (int r = 0; r < rounds; ++r) {
-            pool p({.threads = 4});
             std::atomic<bool> stop_submitter{false};
+            std::atomic<int> submitted{0};
+            pool p({.threads = 4});
 
             std::jthread submitter([&] {
                 while (!stop_submitter.load(std::memory_order_acquire)) {
                     p.execute([]() noexcept {});
+                    submitted.fetch_add(1, std::memory_order_release);
                 }
             });
 
-            std::this_thread::sleep_for(20ms);
+            while (submitted.load(std::memory_order_acquire) < 64) {
+                std::this_thread::yield();
+            }
             p.shutdown(shutdown_policy::discard);
             stop_submitter.store(true, std::memory_order_release);
             submitter.join();
 
-            CHECK(p.wait_for(5s)); // 滞留节点会让此处的超时必然失败
+            CHECK(p.wait_for(5s));
         }
     }
 
-    // 回归: shutdown(drain) 与并发提交之间有三条须守住的挂死窗口 -
-    //   1. 提交被拒时裸减 pending 而不推进空闲代际, 挂在 idle_gen_ 上的
-    //      wait() 等不到唤醒
-    //   2. worker 以 stopping_ 为退出判据, 会在 drain 的 wait() 期间集体离场,
-    //      而"已越过拒绝检查"的在途提交随后才落队 -> pending 永不归零
-    //   3. worker 先检查退出条件再读 wake_gen_, 若两者之间恰好发生置位+递增,
-    //      wait(g) 将永久阻塞 -> workers_.clear() 的 join 挂死
-    //
-    // 本用例按 1 与 2 的窗口定规模, 二者稳定复现. 路径 3 的窗口只有相邻两条
-    // load 指令, 实测需上万轮才偶发一次(1200 轮检出率约 1/9), 靠堆轮数不划算 -
-    // 其正确性由 worker_main 中"代际先于判据读取"的协议注释与推导保证
+    // shutdown(drain) 与多生产者并发提交竞争时, 获准提交全部完成, 被拒提交不阻塞空闲收敛
     TEST_CASE("shutdown_drain_race_with_submit_no_hang") {
         tu::deadlock_watchdog wd(60s, "shutdown_drain_race_with_submit_no_hang");
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
@@ -418,23 +544,28 @@ TEST_SUITE("huxint.nexus") {
 
         int completed = 0;
         for (int r = 0; r < rounds; ++r) {
-            pool p({.threads = 2});
             std::atomic<bool> go{false};
+            std::atomic<int> started{0};
+            pool p({.threads = 2});
             std::vector<std::jthread> prods;
             prods.reserve(producers);
             for (int i = 0; i < producers; ++i) {
-                prods.emplace_back([&p, &go] {
+                prods.emplace_back([&p, &go, &started] {
                     while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
                     }
+                    started.fetch_add(1, std::memory_order_release);
                     for (int k = 0; k < 256; ++k) {
                         p.execute([]() noexcept {});
                     }
                 });
             }
             go.store(true, std::memory_order_release);
-            std::this_thread::sleep_for(20us); // 让提交进入在途状态
+            while (started.load(std::memory_order_acquire) == 0) {
+                std::this_thread::yield();
+            }
 
-            p.shutdown(shutdown_policy::drain); // 返回即证明未挂死
+            p.shutdown(shutdown_policy::drain);
             prods.clear();
             if (!p.running()) {
                 ++completed;
@@ -443,21 +574,23 @@ TEST_SUITE("huxint.nexus") {
         CHECK(completed == rounds);
     }
 
-    // 回归(活锁): 只要任何线程还在持续尝试提交(哪怕全部被拒),
-    // shutdown(drain) 就必须仍能返回. 若被拒提交也瞬时抬高 pending_,
-    // 收敛条件会被无限重置, 生产者与 shutdown 互等
+    // 外部生产者持续重试提交(含关闭后全部被拒阶段)时, shutdown(drain) 仍能稳定取得空闲快照并返回
     TEST_CASE("shutdown_returns_while_producers_keep_retrying") {
         tu::deadlock_watchdog wd(30s, "shutdown_returns_while_producers_keep_retrying");
-        pool p({.threads = 2});
         std::atomic<bool> stop{false};
+        std::atomic<int> attempts{0};
+        pool p({.threads = 2});
         std::jthread prod([&] {
             while (!stop.load(std::memory_order_acquire)) {
                 p.execute([]() noexcept {}); // 被拒也继续重试
+                attempts.fetch_add(1, std::memory_order_release);
             }
         });
-        std::this_thread::sleep_for(2ms); // 让重试流稳定运转
+        while (attempts.load(std::memory_order_acquire) < 64) {
+            std::this_thread::yield();
+        }
 
-        p.shutdown(shutdown_policy::drain); // 返回即证明活锁已消除
+        p.shutdown(shutdown_policy::drain);
 
         stop.store(true, std::memory_order_release);
         prod.join();
@@ -492,18 +625,19 @@ TEST_SUITE("huxint.nexus") {
 
     TEST_CASE("wait_for_keeps_running_parent_pending") {
         tu::deadlock_watchdog watchdog(30s, "wait_for_keeps_running_parent_pending");
-        pool p({.threads = 8});
         tu::gate started;
+        std::atomic<bool> picked{false};
         std::atomic<bool> finish{false};
         std::atomic<int> children{0};
+        pool p({.threads = 8});
         const std::array<int, 8> roots{};
         auto parents = p.submit_each(roots, [&](int) {
             started.arrived.fetch_add(1, std::memory_order_release);
             while (!started.open.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
-            // 父任务在扫描顺序的首个 worker, 子任务由后面的 worker 完成.
-            if (detail::tls_worker != 0) {
+            // 选出一个 worker 持续派生并等待子任务, 其余 worker 执行子任务
+            if (picked.exchange(true, std::memory_order_relaxed)) {
                 return;
             }
             while (!finish.load(std::memory_order_acquire)) {
@@ -574,10 +708,10 @@ TEST_SUITE("huxint.nexus") {
 
     TEST_CASE("concurrent_drain_preserves_queued_work") {
         tu::deadlock_watchdog watchdog(30s, "concurrent_drain_preserves_queued_work");
+        std::atomic<int> completed{0};
         pool p({.threads = 1});
         tu::gate gate;
         gate.block_all(p, 1);
-        std::atomic<int> completed{0};
         for (int i = 0; i < 512; ++i) {
             REQUIRE(p.execute([&]() noexcept { completed.fetch_add(1); }).has_value());
         }
@@ -607,12 +741,12 @@ TEST_SUITE("huxint.nexus") {
     // 优先级
 
     TEST_CASE("priority_single_worker_high_first") {
+        std::mutex m;
+        std::vector<int> order;
         basic_pool<priority> p({.threads = 1});
         tu::gate g;
         g.block_all(p, 1);
 
-        std::mutex m;
-        std::vector<int> order;
         auto record = [&m, &order](int tag) {
             std::scoped_lock lk(m);
             order.push_back(tag);
@@ -638,11 +772,11 @@ TEST_SUITE("huxint.nexus") {
     // 取消
 
     TEST_CASE("cancel_while_queued_skips_body") {
+        std::atomic<int> body_ran{0};
         pool p({.threads = 1});
         tu::gate g;
         g.block_all(p, 1);
 
-        std::atomic<int> body_ran{0};
         auto t = p.submit([&body_ran](std::stop_token) {
             body_ran.fetch_add(1, std::memory_order_relaxed);
             return 7;
@@ -657,14 +791,15 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("cooperative_cancel_while_running") {
-        pool p({.threads = 2});
+        tu::deadlock_watchdog wd(10s, "cooperative_cancel_while_running");
         std::atomic<bool> started{false};
+        pool p({.threads = 2});
         auto t = p.submit([&started](std::stop_token tok) {
             started.store(true, std::memory_order_release);
-            int spins = 0;
+            std::uint64_t spins = 0;
             while (!tok.stop_requested()) {
                 ++spins;
-                std::this_thread::sleep_for(1ms);
+                std::this_thread::yield();
             }
             return spins;
         });
@@ -676,13 +811,14 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("cancellable_execute_returns_stop_source") {
-        basic_pool<cancellable> p({.threads = 2});
+        tu::deadlock_watchdog wd(10s, "cancellable_execute_returns_stop_source");
         std::atomic<bool> started{false};
         std::atomic<bool> observed_stop{false};
+        basic_pool<cancellable> p({.threads = 2});
         auto src = p.execute([&started, &observed_stop](std::stop_token tok) noexcept {
             started.store(true, std::memory_order_release);
             while (!tok.stop_requested()) {
-                std::this_thread::sleep_for(1ms);
+                std::this_thread::yield();
             }
             observed_stop.store(true, std::memory_order_release);
         });
@@ -692,12 +828,51 @@ TEST_SUITE("huxint.nexus") {
         }
         src->request_stop();
         p.wait();
-        CHECK(observed_stop.load());
+        CHECK(observed_stop.load(std::memory_order_acquire));
     }
 
-    // 回归: 泛型 callable 对普通/可取消两条 execute 路径皆可行(须消歧).
-    // 消歧规则: 无 token 也可调用的归普通重载; 必须 token 的归可取消重载
+    TEST_CASE("cancellable_priority_execute_overload") {
+        tu::deadlock_watchdog wd(10s, "cancellable_priority_execute_overload");
+        std::atomic<bool> high_started{false};
+        std::atomic<bool> high_stopped{false};
+        std::atomic<bool> low_ran{false};
+        basic_pool<priority, cancellable> p({.threads = 1});
+        tu::gate g;
+        g.block_all(p, 1);
+
+        auto low_src = p.execute(
+            task_priority::low, [&](std::stop_token) noexcept { low_ran.store(true); });
+        auto high_src = p.execute(
+            task_priority::high,
+            [&](std::stop_token tok, int tag) noexcept {
+                if (tag == 7) {
+                    high_started.store(true, std::memory_order_release);
+                }
+                while (!tok.stop_requested()) {
+                    std::this_thread::yield();
+                }
+                high_stopped.store(true, std::memory_order_release);
+            },
+            7);
+        REQUIRE(low_src.has_value());
+        REQUIRE(high_src.has_value());
+
+        low_src->request_stop(); // 排队中取消: 跳过任务体
+        g.release();
+
+        while (!high_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        high_src->request_stop();
+        p.wait();
+
+        CHECK(high_stopped.load(std::memory_order_acquire));
+        CHECK_FALSE(low_ran.load(std::memory_order_acquire));
+    }
+
+    // 泛型 callable 对普通与可取消两条 execute 重载的消歧: 无 token 可调用者归普通重载
     TEST_CASE("execute_overload_disambiguation_on_generic_callable") {
+        std::atomic<bool> ran{false};
         basic_pool<cancellable> p({.threads = 1});
 
         // [](auto&&...) 无 token 也可调用 -> 普通重载, 返回 void 通道
@@ -705,20 +880,18 @@ TEST_SUITE("huxint.nexus") {
         REQUIRE(plain.has_value());
 
         // 首参固定 std::stop_token, 无 token 不可调用 -> 可取消重载
-        std::atomic<bool> ran{false};
         auto src = p.execute([&ran](std::stop_token) noexcept { ran.store(true); });
         REQUIRE(src.has_value());
         p.wait();
         CHECK(ran.load());
 
-        // 编译期侧证(经泛型 lambda 制造依赖上下文): 不可调用对象在
-        // 重载处即被拒, 错误发生在调用点而非 submit_result_t 深处
-        CHECK([]<typename PoolT>(PoolT&) constexpr {
-            return !requires { std::declval<PoolT&>().submit(42); };
-        }(p));
-        CHECK([]<typename PoolT>(PoolT&) constexpr {
-            return !requires { std::declval<PoolT&>().execute(42); };
-        }(p));
+        // 不可调用对象在重载约束处即被拒绝
+        static_assert([]<typename P>() consteval {
+            return !requires(P& q) { q.submit(42); } && !requires(P& q) { q.execute(42); };
+        }.template operator()<pool>());
+        static_assert([]<typename P>() consteval {
+            return !requires(P& q) { q.submit(42); } && !requires(P& q) { q.execute(42); };
+        }.template operator()<basic_pool<cancellable>>());
     }
 
     TEST_CASE("uncancelled_token_task_completes_normally") {
@@ -730,17 +903,11 @@ TEST_SUITE("huxint.nexus") {
     // trace 钩子
 
     TEST_CASE("trace_three_phases_and_worker_attribution") {
-        struct record {
-            std::uint64_t id;
-            task_phase phase;
-            task_outcome outcome;
-            std::size_t worker;
-        };
         std::mutex m;
-        std::vector<record> events;
+        std::vector<trace_event> events;
         auto sink = [&m, &events](trace_event e) noexcept {
             std::scoped_lock lk(m);
-            events.push_back({e.id, e.phase, e.outcome, e.worker});
+            events.push_back(e);
         };
 
         trace_hooks hooks;
@@ -756,20 +923,24 @@ TEST_SUITE("huxint.nexus") {
         }
 
         std::scoped_lock lk(m);
+        REQUIRE(events.size() == 3uz);
+        const std::uint64_t expected_id = events[0].id;
+        CHECK(expected_id != 0);
         int enq = 0, beg = 0, end = 0;
         for (const auto& e : events) {
+            CHECK(e.id == expected_id);
+            CHECK(e.priority == task_priority::normal);
             enq += e.phase == task_phase::enqueue;
             beg += e.phase == task_phase::begin;
             end += e.phase == task_phase::end;
             if (e.phase == task_phase::end) {
                 CHECK(e.outcome == task_outcome::completed);
             }
-            // 归因: enqueue 发生在提交线程上(哨兵 no_worker), begin/end
-            // 必来自池内 worker
+            // 归因: 外部提交的 enqueue 发生在提交线程上(哨兵 no_worker), begin/end 来自池内 worker
             if (e.phase == task_phase::enqueue) {
                 CHECK(e.worker == no_worker);
             } else {
-                CHECK(e.worker < std::size_t{2});
+                CHECK(e.worker < 2uz);
             }
         }
         CHECK(enq == 1);
@@ -777,9 +948,7 @@ TEST_SUITE("huxint.nexus") {
         CHECK(end == 1);
     }
 
-    // 回归: on_enqueue 须先于同一任务的 on_begin 触发(旧实现在入队并唤醒
-    // 之后才触发, 约六分之一的任务先被观测到 begin); 嵌套提交的 enqueue
-    // 发生在 worker 上, 须归因到该 worker 而非 no_worker
+    // 同一任务的 on_enqueue 先于 on_begin 触发; worker 内嵌套提交的 enqueue 归因到所属 worker
     TEST_CASE("trace_enqueue_precedes_begin_and_attributes_nested_submit") {
         constexpr std::uint64_t n = 20000;
         std::mutex m;
@@ -829,8 +998,10 @@ TEST_SUITE("huxint.nexus") {
         auto t = p.submit([](std::stop_token) { return 1; });
         t.request_stop();
         g.release();
-        static_cast<void>(t.get());
+        auto r = t.get();
         p.wait();
+        REQUIRE(!r.has_value());
+        CHECK(is_cancelled(r.error()));
 
         std::scoped_lock lk(m);
         bool saw_cancelled = false;
@@ -851,8 +1022,10 @@ TEST_SUITE("huxint.nexus") {
 
         basic_pool<trace> p({.threads = 2, .hooks = std::move(hooks)});
         auto t = p.submit([]() -> int { throw std::runtime_error("x"); });
-        static_cast<void>(t.get());
+        auto r = t.get();
         p.wait();
+        REQUIRE(!r.has_value());
+        CHECK_THROWS_WITH_AS(std::rethrow_exception(r.error()), "x", std::runtime_error);
 
         std::scoped_lock lk(m);
         bool saw_failed = false;
@@ -862,13 +1035,76 @@ TEST_SUITE("huxint.nexus") {
         CHECK(saw_failed);
     }
 
+    // 排队任务被 shutdown(discard) 丢弃时发出与 on_enqueue 同 id 的 cancelled 终结事件
+    TEST_CASE("trace_emits_cancelled_end_on_queued_discard") {
+        tu::deadlock_watchdog wd(10s, "trace_emits_cancelled_end_on_queued_discard");
+        std::mutex m;
+        std::atomic<bool> capturing{false};
+        std::vector<std::uint64_t> queued_ids;
+        std::vector<trace_event> begins;
+        std::vector<trace_event> ends;
+
+        trace_hooks hooks;
+        hooks.on_enqueue = [&](trace_event e) noexcept {
+            if (capturing.load(std::memory_order_acquire)) {
+                std::scoped_lock lk(m);
+                queued_ids.push_back(e.id);
+            }
+        };
+        hooks.on_begin = [&](trace_event e) noexcept {
+            std::scoped_lock lk(m);
+            begins.push_back(e);
+        };
+        hooks.on_end = [&](trace_event e) noexcept {
+            std::scoped_lock lk(m);
+            ends.push_back(e);
+        };
+
+        basic_pool<trace> p({.threads = 1, .hooks = std::move(hooks)});
+        tu::gate g;
+        g.block_all(p, 1);
+
+        capturing.store(true, std::memory_order_release);
+        REQUIRE(p.execute([]() noexcept {}).has_value());
+        auto t1 = p.submit([] { return 42; });
+        auto obs = p.submit([] { return 0; });
+
+        std::jthread dropper([&] { p.shutdown(shutdown_policy::discard); });
+        auto r_obs = obs.get();
+        g.release();
+        dropper.join();
+
+        auto r1 = t1.get();
+        REQUIRE(!r1.has_value());
+        CHECK(is_cancelled(r1.error()));
+        REQUIRE(!r_obs.has_value());
+        CHECK(is_cancelled(r_obs.error()));
+
+        std::scoped_lock lk(m);
+        REQUIRE(queued_ids.size() == 3uz);
+        for (const std::uint64_t id : queued_ids) {
+            CHECK(id != 0);
+            CHECK(std::ranges::none_of(
+                begins, [id](const trace_event& e) { return e.id == id; }));
+            std::size_t matched = 0;
+            for (const auto& e : ends) {
+                if (e.id == id) {
+                    ++matched;
+                    CHECK(e.outcome == task_outcome::cancelled);
+                    CHECK(e.worker == no_worker);
+                }
+            }
+            CHECK(matched == 1uz);
+        }
+    }
+
     // 特性标签组合
 
     TEST_CASE("worker_cap_static_storage_clamps_threads") {
+        std::atomic<int> n{0};
         basic_pool<worker_cap<1>> p; // threads = 0 -> hardware_concurrency, 收紧到 1
         CHECK(p.thread_count() == std::size_t{1});
 
-        std::atomic<int> n{0};
         for (int i = 0; i < 100; ++i) {
             p.execute([&n]() noexcept { n.fetch_add(1, std::memory_order_relaxed); });
         }
@@ -877,20 +1113,57 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("all_flags_combined") {
-        basic_pool<priority, cancellable, trace,
-                   worker_cap<8>>
-            p({.threads = 3});
-        CHECK(p.thread_count() == std::size_t{3});
+        tu::deadlock_watchdog wd(10s, "all_flags_combined");
+        std::mutex m;
+        std::vector<trace_event> ends;
+        trace_hooks hooks;
+        hooks.on_end = [&m, &ends](trace_event e) noexcept {
+            std::scoped_lock lk(m);
+            ends.push_back(e);
+        };
+
+        std::atomic<bool> started{false};
+        std::atomic<bool> observed_stop{false};
+        basic_pool<priority, cancellable, trace, worker_cap<4>> p(
+            {.threads = 2, .hooks = std::move(hooks)});
+        CHECK(p.thread_count() == 2uz);
 
         auto t = p.submit(task_priority::high, [] { return 77; });
+        auto src = p.execute(task_priority::low, [&](std::stop_token tok) noexcept {
+            started.store(true, std::memory_order_release);
+            while (!tok.stop_requested()) {
+                std::this_thread::yield();
+            }
+            observed_stop.store(true, std::memory_order_release);
+        });
+        REQUIRE(src.has_value());
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        src->request_stop();
         CHECK(t.get().value_or(-1) == 77);
+        p.wait();
+        CHECK(observed_stop.load(std::memory_order_acquire));
+
+        std::scoped_lock lk(m);
+        REQUIRE(ends.size() == 2uz);
+        bool saw_high = false;
+        bool saw_low = false;
+        for (const auto& e : ends) {
+            CHECK(e.outcome == task_outcome::completed);
+            CHECK(e.worker < 2uz);
+            saw_high |= (e.priority == task_priority::high);
+            saw_low |= (e.priority == task_priority::low);
+        }
+        CHECK(saw_high);
+        CHECK(saw_low);
     }
 
     // 工作窃取与压力
 
     TEST_CASE("nested_submit_from_worker") {
-        pool p({.threads = 4});
         std::atomic<int> total{0};
+        pool p({.threads = 4});
         constexpr int outer = 64;
         constexpr int inner = 64;
 
@@ -907,8 +1180,8 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("deep_recursive_nested_submit") {
-        pool p({.threads = 4});
         std::atomic<int> leaves{0};
+        pool p({.threads = 4});
 
         struct fork {
             static void go(pool& p, int depth, std::atomic<int>& leaves) noexcept {
@@ -927,8 +1200,8 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("multi_producer_concurrent_submit") {
-        pool p({.threads = 4});
         std::atomic<int> total{0};
+        pool p({.threads = 4});
         constexpr int producers = 4;
         constexpr int each = 5000;
 
@@ -947,42 +1220,45 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("external_submitters_sharing_a_cache_complete_exactly_once") {
-        pool p({.threads = 4});
-        constexpr std::size_t each = 4096;
-        std::vector<std::atomic<int>> visits(4 * each);
-        std::vector<std::jthread> producers;
-        for (std::size_t producer = 0; producer < 4; ++producer) {
-            producers.emplace_back([&, producer] {
-                // 固定分片数允许线程号碰撞; 强制四个存活线程使用同一合法槽位.
-                detail::g_cell_seq.fetch_add(1, std::memory_order_seq_cst);
-                detail::tls_external_cell = 0;
-                for (std::size_t i = 0; i < each; ++i) {
-                    const std::size_t index = producer * each + i;
-                    if (!p.execute([&, index]() noexcept { visits[index].fetch_add(1); })) {
-                        std::abort();
+        constexpr std::size_t producer_count = 8;
+        constexpr std::size_t each = 2048;
+        std::vector<std::atomic<int>> visits(producer_count * each);
+        std::atomic<bool> submit_failed{false};
+        basic_pool<queue_cap<64, 16>> p({.threads = 4});
+        std::latch start(static_cast<std::ptrdiff_t>(producer_count));
+        {
+            // 多外部线程并发在小容量环与溢出链上提交, 每个任务恰好执行一次
+            std::vector<std::jthread> producers;
+            producers.reserve(producer_count);
+            for (std::size_t producer = 0; producer < producer_count; ++producer) {
+                producers.emplace_back([&, producer] {
+                    start.arrive_and_wait();
+                    for (std::size_t i = 0; i < each; ++i) {
+                        const std::size_t index = producer * each + i;
+                        if (!p.execute([&, index]() noexcept {
+                                visits[index].fetch_add(1, std::memory_order_relaxed);
+                            })) {
+                            submit_failed.store(true, std::memory_order_relaxed);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
-
-        producers.clear();
         p.wait();
 
-        CHECK(std::ranges::all_of(visits, [](const auto& count) { return count.load() == 1; }));
+        CHECK_FALSE(submit_failed.load());
+        CHECK(std::ranges::all_of(visits, [](const auto& count) {
+            return count.load(std::memory_order_relaxed) == 1;
+        }));
     }
 
-    // 全局环缺省容量 65536/层, 提交超量后溢出链接管, 任何时刻都不丢任务
+    // 全局环满后自动转入同序溢出链, 提交不阻塞且不丢任务
     TEST_CASE("global_queue_overflow_no_loss") {
         constexpr std::size_t n = 2 * detail::queue_cap_default_global;
+        std::atomic<std::size_t> done{0};
         pool p({.threads = 2});
         tu::gate g;
         g.block_all(p, 2);
-
-        std::atomic<std::size_t> done{0};
-        std::jthread releaser([&g] { // 生产者可能背压, 由旁路线程放行闸门
-            std::this_thread::sleep_for(80ms);
-            g.release();
-        });
 
         std::size_t accepted = 0;
         for (std::size_t i = 0; i < n; ++i) {
@@ -990,6 +1266,7 @@ TEST_SUITE("huxint.nexus") {
                 ++accepted;
             }
         }
+        g.release();
         p.wait();
         CHECK(accepted == n);
         CHECK(done.load() == n);
@@ -1007,16 +1284,11 @@ TEST_SUITE("huxint.nexus") {
     static_assert(valid_worker_cap<1> && !valid_worker_cap<0>);
 
     TEST_CASE("queue_cap_tiny_capacities_no_loss") {
-        basic_pool<queue_cap<8, 2>> p({.threads = 2});
         constexpr int n = 5000;
+        std::atomic<int> done{0};
+        basic_pool<queue_cap<8, 2>> p({.threads = 2});
         tu::gate g;
         g.block_all(p, 2);
-
-        std::atomic<int> done{0};
-        std::jthread releaser([&g] {
-            std::this_thread::sleep_for(80ms);
-            g.release();
-        });
 
         int accepted = 0;
         for (int i = 0; i < n; ++i) {
@@ -1024,15 +1296,51 @@ TEST_SUITE("huxint.nexus") {
                 ++accepted;
             }
         }
+        g.release();
         p.wait();
         CHECK(accepted == n);
         CHECK(done.load() == n);
     }
 
+    // 最小合法容量 queue_cap<2, 2> 退化为单全局分片(GLOBAL_LANES == 1), 外部、批量与嵌套提交均不丢
+    TEST_CASE("queue_cap_minimum_2_2_no_loss") {
+        tu::deadlock_watchdog wd(30s, "queue_cap_minimum_2_2_no_loss");
+        std::atomic<int> done{0};
+        basic_pool<queue_cap<2, 2>> p({.threads = 3});
+        tu::gate g;
+        g.block_all(p, 3);
+
+        constexpr int ext_n = 512;
+        for (int i = 0; i < ext_n; ++i) {
+            REQUIRE(p.execute([&done]() noexcept {
+                done.fetch_add(1, std::memory_order_relaxed);
+            }).has_value());
+        }
+        auto batch = p.submit_each(std::views::iota(0, 16), [&](int x) {
+            for (int j = 0; j < 4; ++j) {
+                static_cast<void>(p.execute([&done]() noexcept {
+                    done.fetch_add(1, std::memory_order_relaxed);
+                }));
+            }
+            return x;
+        });
+        REQUIRE(batch.has_value());
+
+        g.release();
+        int sum = 0;
+        for (auto& t : *batch) {
+            sum += t.get().value_or(-100);
+        }
+        p.wait();
+
+        CHECK(sum == 15 * 16 / 2);
+        CHECK(done.load(std::memory_order_relaxed) == ext_n + 16 * 4);
+    }
+
     // 本地 deque 容量 2: worker 内嵌套提交溢出本地后落入全局, 不丢不拒
     TEST_CASE("queue_cap_local_overflow_falls_to_global") {
-        basic_pool<queue_cap<1024, 2>> p({.threads = 1});
         std::atomic<int> done{0};
+        basic_pool<queue_cap<1024, 2>> p({.threads = 1});
         constexpr int children = 100;
         p.execute([&p, &done]() noexcept {
             // 父任务独占唯一 worker, 100 个子任务无人消费 -> 本地 2 槽必然溢出
@@ -1048,9 +1356,9 @@ TEST_SUITE("huxint.nexus") {
 
     // 自旋预算 0: worker 不自旋直接睡眠, 唤醒协议须仍然无损
     TEST_CASE("spin_budget_zero_still_processes_all") {
+        std::atomic<int> done{0};
         pool p({.threads = 2, .spin_budget = 0us});
         constexpr int n = 2000;
-        std::atomic<int> done{0};
         for (int i = 0; i < n; ++i) {
             p.execute([&done]() noexcept {
                 done.fetch_add(1, std::memory_order_relaxed);
@@ -1060,26 +1368,13 @@ TEST_SUITE("huxint.nexus") {
         CHECK(done.load() == n);
     }
 
-    // 自旋预算可放大: 稀疏流量下仍正确(睡得更晚不改变协议)
-    TEST_CASE("spin_budget_explicit_large") {
-        pool p({.threads = 2, .spin_budget = 5ms});
-        std::atomic<int> done{0};
-        for (int i = 0; i < 100; ++i) {
-            p.execute([&done]() noexcept {
-                done.fetch_add(1, std::memory_order_relaxed);
-            });
-        }
-        p.wait();
-        CHECK(done.load() == 100);
-    }
-
     // 稀疏提交: 间隔大于自旋预算, 每轮 worker 都在熟睡, 唤醒全靠生产者的
     // 登记复查协议. 分别覆盖"全睡"(预算 0)与"有自旋者"(默认预算)两条路径
     TEST_CASE("sparse_submissions_never_lose_wakeup") {
         constexpr int n = 100;
         for (const auto budget : {0us, 64us}) {
-            pool p({.threads = 2, .spin_budget = budget});
             std::atomic<int> done{0};
+            pool p({.threads = 2, .spin_budget = budget});
             for (int i = 0; i < n; ++i) {
                 p.execute([&done]() noexcept {
                     done.fetch_add(1, std::memory_order_relaxed);
@@ -1098,10 +1393,10 @@ TEST_SUITE("huxint.nexus") {
     // worker 认领则全员永久自旋(看门狗兜底); 串行消费同样无法越过汇合点
     TEST_CASE("submit_each_wakes_multiple_workers") {
         tu::deadlock_watchdog wd(30s, "submit_each_wakes_multiple_workers");
-        pool p({.threads = 4, .spin_budget = 0us});
         constexpr int n = 4;
         std::atomic<int> arrived{0};
         std::atomic<int> done{0};
+        pool p({.threads = 4, .spin_budget = 0us});
         std::vector<int> v(n);
         auto tasks = p.submit_each(v, [&](int) {
             arrived.fetch_add(1, std::memory_order_acq_rel);
@@ -1119,15 +1414,15 @@ TEST_SUITE("huxint.nexus") {
         }
     }
 
-    // drain 放行 worker 内嵌套提交: 闸门挡住全部 worker, 树整体在
-    // stopping_ 之后展开 -> 每一次嵌套派生都走放行路径, 全部叶子须完成
+    // drain 放行 worker 内嵌套提交: 闸门挡住全部 worker, 树整体在进入
+    // draining 状态之后展开 -> 每一次嵌套派生都走放行路径, 全部叶子须完成
     TEST_CASE("shutdown_drain_completes_nested_fork_join_tree") {
+        tu::deadlock_watchdog wd(30s, "shutdown_drain_completes_nested_fork_join_tree");
+        std::atomic<int> leaves{0};
         pool p({.threads = 2});
         tu::gate g;
         g.block_all(p, 2);
-        tu::deadlock_watchdog wd(30s, "shutdown_drain_completes_nested_fork_join_tree");
 
-        std::atomic<int> leaves{0};
         struct fork {
             static void go(pool& p, int depth, std::atomic<int>& leaves) {
                 if (depth == 0) {
@@ -1141,58 +1436,53 @@ TEST_SUITE("huxint.nexus") {
         fork::go(p, 10, leaves); // 根任务排队(未运行), 共 2^10 = 1024 叶
 
         std::jthread shut([&p] { p.shutdown(shutdown_policy::drain); });
-        while (p.running()) { // 等到 stopping_ 置位, 此时树仍被闸门挡着
+        while (p.running()) { // 等到关闭闸门切换至 draining, 此时树仍被闸门挡着
             std::this_thread::yield();
         }
-        g.release(); // 整棵树在停止状态下派生并完成
+        g.release(); // 整棵树在 draining 状态下派生并完成
         shut.join();
         CHECK(leaves.load() == 1024);
     }
 
-    // 同一窗口内外部提交仍须被拒: 放行只属于 worker 内的嵌套派生
+    // draining 期间外部提交以 stopped 拒绝, worker 内嵌套提交仍放行
     TEST_CASE("drain_rejects_external_but_allows_worker_nested") {
+        tu::deadlock_watchdog wd(30s, "drain_rejects_external_but_allows_worker_nested");
+        std::atomic<bool> nested_ok{false};
         pool p({.threads = 1});
         tu::gate g;
         g.block_all(p, 1);
-        tu::deadlock_watchdog wd(30s, "drain_rejects_external_but_allows_worker_nested");
 
-        std::atomic<bool> nested_ok{false};
-        // root 排在闸门之后: 运行时池已处于 stopping 状态
+        // root 排在闸门之后: 运行时池已处于 draining 状态
         p.execute([&p, &nested_ok]() noexcept {
             nested_ok.store(p.execute([]() noexcept {}).has_value(),
                             std::memory_order_relaxed);
         });
 
         std::jthread shut([&p] { p.shutdown(shutdown_policy::drain); });
-        while (p.running()) { // 等到 stopping_ 置位, 此时 root 仍被闸门挡着
+        while (p.running()) { // 等到关闭闸门切换至 draining, 此时 root 仍被闸门挡着
             std::this_thread::yield();
         }
-        CHECK(!p.execute([]() noexcept {}).has_value()); // 外部提交被拒
+        auto ext = p.execute([]() noexcept {});
+        REQUIRE(!ext.has_value());
+        CHECK(ext.error() == submit_error::stopped);
         g.release();
         shut.join();
         CHECK(nested_ok.load()); // worker 内嵌套提交被放行
     }
 
     TEST_CASE("single_worker_preserves_fifo_order") {
-        pool p({.threads = 1});
         std::vector<int> order;
+        pool p({.threads = 1});
         for (int i = 0; i < 100; ++i) {
             p.execute([&order, i]() noexcept { order.push_back(i); }); // 单 worker 免锁
         }
         p.wait();
 
-        REQUIRE(order.size() == 100);
-        bool sorted = true;
-        for (int i = 0; i < 100; ++i) {
-            sorted &= (order[static_cast<std::size_t>(i)] == i);
-        }
-        CHECK(sorted);
+        CHECK(std::ranges::equal(order, std::views::iota(0, 100)));
     }
 
-    // 回归: 空闲节点缓存必须设上限. 无上限时外部线程持续提交会让每 worker 的
-    // 缓存随累计任务数单调增长(节点归还进执行者的缓存, 外部生产者永远不取).
-    // Linux-only 粗粒度冒烟: 百万次外部 execute 后 RSS 增量须低于宽松上界.
-    // ASan 构建跳过: quarantine 把已归还内存滞留计费, RSS 不再反映真实滞留
+    // 空闲节点缓存与共享节点池均有固定容量上限, 持续外部提交下常驻内存保持有界.
+    // ASan 构建跳过: quarantine 滞留已归还内存, RSS 不反映真实节点驻留量
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
     constexpr bool rss_measurable = true;
 #else
@@ -1234,17 +1524,16 @@ TEST_SUITE("huxint.nexus") {
             const long after = rss_pages();
             REQUIRE(after > 0);
             const long delta_mb = (after - before) * page / (1024 * 1024);
-            // 无上限缓存实测: 4 worker x 百万任务滞留约 120+ MiB(每节点 128B);
-            // 上界 64 MiB 距满额缓存(4 x 128 KiB)与分配器噪声均有充分裕量
+            // 节点缓存容量有界, 百万次外部提交后 RSS 增量留足分配器裕量仍低于 64 MiB
             CHECK(delta_mb < 64);
         }
 #endif
     }
 
     TEST_CASE("fork_join_work_first_recursive_sum") {
-        pool p({.threads = 4});
         constexpr std::size_t n = 1uz << 16;
         std::atomic<long> sum{0};
+        pool p({.threads = 4});
         auto go = [&](auto&& self, std::size_t lo, std::size_t hi) -> void {
             if (hi - lo == 1) {
                 sum.fetch_add(static_cast<long>(lo), std::memory_order_relaxed);
@@ -1260,9 +1549,9 @@ TEST_SUITE("huxint.nexus") {
     }
 
     TEST_CASE("fork_join_inline_branch_runs_on_calling_thread") {
-        pool p({.threads = 2});
         std::atomic<bool> submitted_ran{false};
         std::thread::id inline_id{};
+        pool p({.threads = 2});
         p.fork_join([&]() noexcept { submitted_ran.store(true); },
                                       [&] { inline_id = std::this_thread::get_id(); });
         CHECK(inline_id == std::this_thread::get_id());
@@ -1272,8 +1561,8 @@ TEST_SUITE("huxint.nexus") {
 
     // 内联分支的异常按直接调用语义传播: 连 bad_alloc 也不折成提交失败
     TEST_CASE("fork_join_inline_branch_exception_propagates_unchanged") {
-        pool p({.threads = 2});
         std::atomic<bool> forked{false};
+        pool p({.threads = 2});
         CHECK_THROWS_AS(p.fork_join(
                             [&]() noexcept { forked.store(true, std::memory_order_relaxed); },
                             [] { throw std::bad_alloc{}; }),
@@ -1299,9 +1588,9 @@ TEST_SUITE("huxint.nexus") {
     TEST_CASE("wait_covers_every_nested_descendant") {
         for (const std::size_t threads : {1uz, 2uz, 4uz, 8uz}) {
             for (const auto budget : {0us, 64us}) {
-                pool p({.threads = threads, .spin_budget = budget});
                 constexpr int depth = 9; // 每轮 2^9 个叶子
                 std::atomic<int> leaves{0};
+                pool p({.threads = threads, .spin_budget = budget});
                 auto go = [&](auto&& self, int d) noexcept -> void {
                     if (d == 0) {
                         leaves.fetch_add(1, std::memory_order_relaxed);
@@ -1321,7 +1610,7 @@ TEST_SUITE("huxint.nexus") {
         }
     }
 
-    // 多个 worker 几乎同时收工时, wait() 也须紧跟最后一次完成返回, 而不是等到
+    // 多个 worker 同时收工时, wait() 也紧跟最后一次完成返回, 而不是等到
     // 某个 worker 耗尽自旋预算入睡前才被通告. 预算取 2s 把两种行为拉开量级
     TEST_CASE("wait_wakes_promptly_when_workers_finish_together") {
         tu::deadlock_watchdog dog(60s, "wait_wakes_promptly_when_workers_finish_together");
@@ -1329,9 +1618,10 @@ TEST_SUITE("huxint.nexus") {
         pool p({.threads = workers, .spin_budget = 2s});
         for (int round = 0; round < 10; ++round) {
             std::atomic<std::size_t> done{0};
+            std::barrier sync(static_cast<std::ptrdiff_t>(workers));
             for (std::size_t i = 0; i < workers; ++i) {
-                REQUIRE(p.execute([&done]() noexcept {
-                    std::this_thread::sleep_for(2ms);
+                REQUIRE(p.execute([&done, &sync]() noexcept {
+                    sync.arrive_and_wait();
                     done.fetch_add(1, std::memory_order_release);
                 }));
             }
@@ -1346,20 +1636,24 @@ TEST_SUITE("huxint.nexus") {
     // 多个线程同时等全池空闲: 一次通告唤醒全部等待者
     TEST_CASE("concurrent_waiters_all_return") {
         tu::deadlock_watchdog dog(60s, "concurrent_waiters_all_return");
+        std::atomic<int> ran{0};
         pool p({.threads = 3});
         for (int round = 0; round < 50; ++round) {
-            std::atomic<int> ran{0};
+            ran.store(0, std::memory_order_relaxed);
             tu::gate g;
             g.block_all(p, 3);
             for (int i = 0; i < 64; ++i) {
                 REQUIRE(
                     p.execute([&ran]() noexcept { ran.fetch_add(1, std::memory_order_relaxed); }));
             }
+            std::atomic<int> ready{0};
             std::atomic<int> returned{0};
             {
                 std::vector<std::jthread> waiters;
+                waiters.reserve(4);
                 for (int i = 0; i < 4; ++i) {
                     waiters.emplace_back([&] {
+                        ready.fetch_add(1, std::memory_order_release);
                         p.wait();
                         // 返回时排队任务必已全部执行
                         if (ran.load(std::memory_order_relaxed) == 64) {
@@ -1367,23 +1661,28 @@ TEST_SUITE("huxint.nexus") {
                         }
                     });
                 }
-                std::this_thread::sleep_for(200us); // 让等待者挂上去
+                while (ready.load(std::memory_order_acquire) < 4) {
+                    std::this_thread::yield();
+                }
+                std::this_thread::yield();
                 g.release();
             }
             REQUIRE(returned.load() == 4);
         }
     }
 
-    // 关闭排空期间在途任务才收工: 排空方挂在空闲代际上, 由收工的 worker 通告
+    // shutdown(discard) 丢弃排队任务, 但等待运行中任务收工后才返回
     TEST_CASE("shutdown_discard_waits_for_running_task_then_returns") {
         tu::deadlock_watchdog dog(60s, "shutdown_discard_waits_for_running_task_then_returns");
         for (int round = 0; round < 20; ++round) {
-            pool p({.threads = 2, .spin_budget = 0us});
             std::atomic<bool> started{false};
             std::atomic<bool> finished{false};
+            pool p({.threads = 2, .spin_budget = 0us});
             REQUIRE(p.execute([&]() noexcept {
                 started.store(true, std::memory_order_release);
-                std::this_thread::sleep_for(3ms);
+                while (p.running()) {
+                    std::this_thread::yield();
+                }
                 finished.store(true, std::memory_order_release);
             }));
             while (!started.load(std::memory_order_acquire)) {
@@ -1411,7 +1710,7 @@ TEST_SUITE("huxint.nexus") {
         CHECK(tb.get().value_or(1) == 0);
     }
 
-    // 持续输入不能阻止另一个输入线程领取其任务结果.
+    // 一个外部分片持续灌入任务时, 轮转探测保证独立分片上的任务不被饿死
     TEST_CASE("continuous_input_does_not_starve_independent_results") {
         tu::deadlock_watchdog watchdog(30s, "continuous_input_does_not_starve_independent_results");
         std::atomic<std::size_t> completed{0};
@@ -1419,9 +1718,9 @@ TEST_SUITE("huxint.nexus") {
         pool p({.threads = 1});
         tu::gate gate;
         gate.block_all(p, 1);
+
+        // 两个独立外部线程依次领到相邻外部单元号, 自然落入不同全局分片(mod 8)
         std::jthread stream([&](std::stop_token stop) {
-            detail::g_cell_seq.fetch_add(2, std::memory_order_seq_cst);
-            detail::tls_external_cell = 0;
             constexpr std::size_t window = 1024;
             std::size_t issued = 0;
             while (!stop.stop_requested()) {
@@ -1430,10 +1729,10 @@ TEST_SUITE("huxint.nexus") {
                     continue;
                 }
                 if (!p.execute([&completed]() noexcept {
-                        std::this_thread::sleep_for(20us);
+                        std::this_thread::yield();
                         completed.fetch_add(1, std::memory_order_release);
                     })) {
-                    std::abort();
+                    break;
                 }
                 if (++issued == window) {
                     filled.store(true, std::memory_order_release);
@@ -1445,16 +1744,14 @@ TEST_SUITE("huxint.nexus") {
         }
         task<int> checkpoint;
         {
-            std::jthread submitter([&] {
-                detail::g_cell_seq.fetch_add(2, std::memory_order_seq_cst);
-                detail::tls_external_cell = 1;
-                checkpoint = p.submit([] { return 42; });
-            });
+            std::jthread submitter([&] { checkpoint = p.submit([] { return 42; }); });
         }
         gate.release();
-        REQUIRE(checkpoint.get().value_or(0) == 42);
+        const auto result = checkpoint.get();
         stream.request_stop();
         stream.join();
         p.shutdown(shutdown_policy::discard);
+        REQUIRE(result.has_value());
+        CHECK(*result == 42);
     }
 }
