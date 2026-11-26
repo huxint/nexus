@@ -21,6 +21,7 @@ target_link_libraries(your_app PRIVATE huxint::nexus)
 ```
 
 直接使用头文件时，添加 `include/` 并指定 `-std=c++26 -fcontracts -pthread`。
+注意：GCC 的 `-fcontracts` 即使在 `-O2` 或下游 `Release` 构建下也默认采用 `enforce` 求值语义（`huxint::nexus` 仅通过 `INTERFACE` 注入 `-fcontracts` 以满足链接要求，不强制覆盖求值语义）；下游 CMake 目标或直接引入头文件的 Release 构建若需消除契约检查开销，应显式添加 `-fcontract-evaluation-semantic=ignore`。
 
 ### 可选构建项
 
@@ -28,13 +29,12 @@ target_link_libraries(your_app PRIVATE huxint::nexus)
 
 | 选项 | 用途 |
 | :--- | :--- |
-| `-DCMAKE_BUILD_TYPE=Debug` | 调试构建，启用契约检查 |
+| `-DCMAKE_BUILD_TYPE=Debug` | 调试构建，本仓库自有目标启用 `enforce` 契约检查 |
 | `-DSANITIZER=address` / `thread` | 启用 ASan 或 TSan，均同时启用 UBSan |
-| `-DBUILD_MODULE=ON` | 构建 `huxint.nexus` 模块及冒烟测试 |
+| `-DBUILD_MODULE=ON` | 构建 `huxint.nexus` 模块及冒烟测试（须使用 `-G Ninja`，不支持 `Unix Makefiles`） |
 | `-DWITH_STDEXEC=ON -DSTDEXEC_ROOT=<include-root>` | 构建 stdexec 集成测试；路径下须包含 `stdexec/` |
 
-模块模式使用 `import huxint.nexus;`；使用方所需的标准库头应置于 `import` 之前。
-参见 [模块示例](../module/smoke.cpp)。
+模块模式下 CMake 消费方链接 `huxint::nexus_module`（`nexus_module` 的别名目标），源码中使用 `import huxint.nexus;`，并将使用方所需的标准库头置于 `import` 之前。参见 [模块示例](../module/smoke.cpp)。
 
 ## 线程池配置
 
@@ -42,16 +42,16 @@ target_link_libraries(your_app PRIVATE huxint::nexus)
 huxint::nexus::basic_pool<huxint::nexus::priority> p({.threads = 4});
 ```
 
-普通用途使用 `pool` 即可。运行期选项为 `threads`（0 表示硬件并发数）、
-`spin_budget`（默认 64 µs）和 `hooks`。构造可能抛出；需要返回值式构造时使用 `pool::try_create()`。
+普通用途使用 `pool` 即可。运行期选项为 `threads`（`0` 表示硬件并发数）、
+`spin_budget`（默认 64 µs）和 `hooks`（仅在启用 `trace` 标签时生效）。直接构造可能抛出异常；需要返回值式零抛构造时使用 `pool::try_create()`，返回 `std::expected<std::unique_ptr<pool>, submit_error>`（泛型池同理返回对应 `basic_pool` 的 `unique_ptr`）。
 
 | `basic_pool` 标签 | 能力 |
 | :--- | :--- |
 | `priority` | high / normal / low 三层优先级，按尽力而为的方式调度 |
-| `cancellable` | 接收 `stop_token` 的 `execute` 返回 `expected<stop_source, submit_error>` |
-| `trace` | `on_enqueue` / `on_begin` / `on_end` 钩子 |
-| `worker_cap<N>` | 工作线程句柄容器使用静态容量 |
-| `queue_cap<G, L>` | 全局 / 本地容量，默认 65536 / 256，须为至少 2 的二次幂 |
+| `cancellable` | 接收 `stop_token` 首参的 `execute` 返回 `std::expected<std::stop_source, submit_error>` |
+| `trace` | 启用 `hooks` 中的 `on_enqueue` / `on_begin` / `on_end` 钩子 |
+| `worker_cap<N>` | 工作线程句柄容器使用静态容量 `N` |
+| `queue_cap<G, L>` | 每个优先级层的全局环总容量 `G`（最多均分至 8 个分片，如默认 `65536 = 8 × 8192`）与单线程本地队列容量 `L`（默认 `256`），均须为不小于 2 的 2 的幂 |
 
 ## 运行基准
 
@@ -64,5 +64,5 @@ huxint::nexus::basic_pool<huxint::nexus::priority> p({.threads = 4});
 | `./build/nexus_allocation_bench` | 统计普通 `operator new` 的调用次数和累计请求字节数，不是峰值内存 |
 | `./build/nexus_core_bench` | 测量建池至首个结果和销毁、整数索引遍历、批量提交与结果汇合的耗时中位数 |
 
-前两个程序支持 `--quick` 缩短扫描。粒度基准还支持 `--tuned`，单独测量显式 `grain=256`。
+`./build/nexus_bench` 与 `./build/nexus_parallel_bench` 支持 `--quick` 缩短扫描；`./build/nexus_parallel_bench` 还支持 `--tuned`（与 `--quick` 互斥），单独测量显式 `grain=256`。
 安装 oneTBB 后，配置阶段会自动将其加入第三方对照。

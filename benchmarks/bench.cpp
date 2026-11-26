@@ -194,7 +194,7 @@ namespace {
             go(p, leaves, d - 1);
         }
     };
-    struct cf_fork {
+    struct nexus_fork {
         using pool_t = huxint::nexus::pool;
         static void go(pool_t& p, std::atomic<std::size_t>& leaves, std::size_t d) noexcept {
             if (d == 0) {
@@ -399,7 +399,7 @@ int main(int argc, char** argv) {
         }));
         const double ours = mops(leaves_expect, best_pool_seconds(reps, make_ours, [&](auto& p) {
             std::atomic<std::size_t> leaves{0};
-            cf_fork::go(p, leaves, depth);
+            nexus_fork::go(p, leaves, depth);
             wait_count(leaves, leaves_expect);
         }));
         throughput_row(std::format("binary split depth {}", depth), tf, bs, ours);
@@ -407,7 +407,7 @@ int main(int argc, char** argv) {
 
     // 吞吐: 多生产者竞争提交
 
-    section("throughput: multi-producer huxint::nexus submit (M tasks/s)");
+    section("throughput: multi-producer concurrent submit (M tasks/s)");
     comparison_header();
     for (const std::size_t producers : {std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
         const std::size_t each = 100'000 / scale;
@@ -725,15 +725,15 @@ int main(int argc, char** argv) {
             }));
             const double ours = mops(leaves_expect, best_pool_seconds(reps, make_ours, [&](auto& p) {
                 std::atomic<std::size_t> leaves{0};
-                cf_fork::go(p, leaves, depth);
+                nexus_fork::go(p, leaves, depth);
                 wait_count(leaves, leaves_expect);
             }));
             xrow(std::format("binary split depth {}", depth), tbb, mcq, ours);
         }
 
-        // 分块并行映射: TBB parallel_for 与本库 chunked 入口同 grain 同负载.
-        // 每块结果经任务内 volatile 消费: 直接内联的循环会被 DCE 整段删除
-        // (实测出现过 0.00ms 的假数), volatile 写入强制实算留存
+        // 分块并行遍历: TBB parallel_for 与本库 chunked 入口同 grain 同负载.
+        // 每块结果经任务内 volatile 消费: 直接内联的循环会被 DCE 整段删除,
+        // volatile 写入强制实算留存
         {
             std::vector<std::uint64_t> data(quick ? 64 : 512, LONG_ITERS);
             std::println("{:<{}} {:>{}} {:>{}} {:>9}", "case (ms)", NAME_W, "oneTBB", COL_W, "ours",
@@ -771,7 +771,7 @@ int main(int argc, char** argv) {
                                 1e3;
             const std::string ratio =
                 tbb && ours > 0 ? std::format("{:.2f}x", *tbb / ours) : std::string("n/a");
-            std::println("{:<{}} {:>{}} {:>{}.2f} {:>9}", "parallel map x64 chunks", NAME_W,
+            std::println("{:<{}} {:>{}} {:>{}.2f} {:>9}", "parallel_for_chunked x64", NAME_W,
                          cell(tbb), COL_W, ours, COL_W, ratio);
         }
     }

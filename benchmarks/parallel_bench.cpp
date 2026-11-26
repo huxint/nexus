@@ -1,5 +1,4 @@
 // 独立、无共享计数器业务负载的并行粒度基准. --quick 缩短扫描.
-// 同一源码可直接用旧版头编译, 比较相同接口与回调语义.
 // --tuned 单独复测 grain=256, 排除逐元素调度模式对机器负载的影响.
 #include <nexus/nexus.hpp>
 #include <algorithm>
@@ -56,8 +55,25 @@ namespace {
 }
 
 int main(int argc, char** argv) {
-    const bool quick = argc > 1 && std::string_view(argv[1]) == "--quick";
-    const bool tuned = argc > 1 && std::string_view(argv[1]) == "--tuned";
+    bool quick = false;
+    bool tuned = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--quick") {
+            quick = true;
+        } else if (arg == "--tuned") {
+            tuned = true;
+        } else {
+            std::fprintf(stderr, "usage: %s [--quick | --tuned]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (quick && tuned) {
+        std::fprintf(stderr,
+                     "usage: %s [--quick | --tuned] (--quick and --tuned cannot be used together)\n",
+                     argv[0]);
+        return 2;
+    }
     const std::vector<std::size_t> sizes = tuned ? std::vector<std::size_t>{262144}
                                        : quick ? std::vector<std::size_t>{4096, 262144}
                                                 : std::vector<std::size_t>{64, 4096, 262144};

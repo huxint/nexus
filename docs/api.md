@@ -10,22 +10,28 @@
 
 | 接口 | 行为 |
 | :--- | :--- |
-| `submit(f, args...)` | 返回 `task<R>`，通过 `get()` 等待并取值 |
-| `execute(f, args...)` | 即发即忘，返回 `submit_status`；回调须 `noexcept` |
-| `submit_each(range, f)` | 批量提交，返回 `expected<vector<task<R>>, submit_error>` |
-| `fork_join(f, g)` | `f` 入队、`g` 内联执行；`f` 须 `noexcept`，提交失败时不执行 `g`；由外部 `p.wait()` 汇合 |
-| `parallel_map(p, range, f)` | 惰性视图，首次迭代整批提交，按输入顺序交付结果；`batch_error()` 检查批量提交错误 |
-| `parallel_for(p, range, f)` | 对每个元素调用 `f`，阻塞至完成并返回状态 |
-| `parallel_map_chunked` / `parallel_for_chunked` | 按 `grain` 分块，回调接收子区间视图 |
+| `submit(f, args...)` | 返回 `task<R>`，通过 `get()` 等待并取值；启用 `priority` 标签时支持 `submit(task_priority, f, args...)` |
+| `execute(f, args...)` | 即发即忘，返回 `submit_status`；回调须 `noexcept`；启用 `priority` 标签时支持 `execute(task_priority, f, args...)` |
+| `submit_each(range, f)` | 批量提交单趟或多趟区间，元素按值拷贝入各闭包，返回 `std::expected<std::vector<task<R>>, submit_error>` |
+| `fork_join(f, g)` | `f` 入队、`g` 内联执行，返回 `submit_status`；`f` 须 `noexcept`，提交失败时不执行 `g`；由外部 `p.wait()` 汇合 |
+| `parallel_map(p, range, f)` | 惰性视图 `parallel_view`，首次迭代或 `run()` 时整批提交，按输入顺序产出 `std::expected<R, std::exception_ptr>` |
+| `parallel_for(p, range, f)` | 对每个元素调用返回 `void` 的 `f`，阻塞至完成，返回 `[[nodiscard]] std::expected<void, std::exception_ptr>`（首个提交或回调错误） |
+| `parallel_map_chunked(p, range, f, grain = 0)` | 要求 `std::ranges::forward_range`；按 `grain` 分块（`0` 或省略取 `p.thread_count()`），回调接收子区间视图，返回 `parallel_view` |
+| `parallel_for_chunked(p, range, f, grain = 0)` | 要求 `std::ranges::forward_range` 且 `f` 返回 `void`；分块规则同上，返回 `[[nodiscard]] std::expected<void, std::exception_ptr>` |
 
-`parallel_for` 自动安排调度，单个元素抛出异常后仍会处理其余元素。
-连续区间可直接访问元素，机器字范围内的整数 `std::views::iota` 可由工作线程按下标生成。
-需要按子区间处理或每块返回一个结果时使用 `*_chunked`；`grain` 决定回调看到的块大小，
-省略时取池线程数。
+`submit_status` 派生自 `std::expected<void, submit_error>`，去掉了类型级 `[[nodiscard]]`，由 `execute` 与 `fork_join` 返回。
 
-多趟区间的左值元素按引用访问，可原地修改；单趟输入（如 `std::views::istream`）和代理引用
-按值快照，回调修改快照不会写回输入。所有快照准备成功后才发布任务。
-并行回调需要支持并发调用，底层数据须在任务完成前保持有效。
+`parallel_map` / `parallel_map_chunked` 返回的 `parallel_view` 为单趟视图，不可拷贝且不可移动：
+迭代按原始顺序产出 `std::expected<R, std::exception_ptr>`，`run()` 可在不收集返回值时整批执行并返回首个错误，
+`batch_error()` 检查整批提交错误，`~parallel_view()` 阻塞至全部已提交任务完成。
+
+`parallel_for` 自动安排分块调度，单个元素抛出异常后仍会处理其余元素，并保留首个错误。
+连续区间可直接访问元素，机器字范围内的整数 `std::views::iota` 由工作线程按下标生成。
+
+区间类别与元素传递：
+- `parallel_map_chunked` 与 `parallel_for_chunked` 要求 `std::ranges::forward_range`，回调接收底层区间的子视图。
+- `parallel_map` 与 `parallel_for` 接受任意 `std::ranges::input_range`（如 `std::views::istream`）：`forward_range` 的左值元素按引用访问、可原地修改；单趟输入和代理引用在提交线程按值快照（全部快照准备成功后才发布任务），修改快照不会写回输入。`submit_each` 同样接受 `input_range`，元素一律按值拷贝。
+- 并行回调需要支持并发调用，底层区间数据须在任务完成（及 `parallel_view` 析构）前保持有效。
 
 ## 任务组合
 
@@ -33,8 +39,9 @@
 | :--- | :--- |
 | `map(f)` | 变换成功值；元组支持展开传参 |
 | `and_then(f)` | 接续返回 `task<U>` 的计算 |
-| `inspect(f)` | 观察成功值，保留原结果 |
-| `when_all(tasks...)` / `when_all(vector<task<T>>)` | 汇合为元组 / 向量结果 |
+| `inspect(f)` | 观察成功值（左值引用），保留原结果 |
+| `when_all(tasks...)` | 汇合非 `void` 任务包，返回 `task<std::tuple<Ts...>>` |
+| `when_all(std::move(tasks))` | 汇合右值 `std::ranges::sized_range`：值任务返回 `task<std::vector<T>>`，`task<void>` 区间返回 `task<void>` |
 
 ```cpp
 auto sum = when_all(
@@ -46,17 +53,33 @@ auto sum = when_all(
 续延内联执行，适合短计算；父任务已完成时直接在调用线程执行，并省去续延节点分配。
 重计算可在 `and_then` 中再次 `submit`。
 
-## 等待与取消
+## 等待、状态与取消
 
-- `p.wait()` 等待全池任务；`task::wait()` 只等待当前任务，不取值。
-- `shutdown(shutdown_policy::drain)` 排空退出，析构默认采用此策略。
-- `shutdown(shutdown_policy::discard)` 丢弃未执行任务，等待运行中的任务结束。
-- `task::request_stop()` 请求取消；运行中需回调接收并轮询 `std::stop_token`。
-- 错误可用 `submit_error_of()` / `is_cancelled()` 识别。
+- **池等待与状态**：`p.wait()` 阻塞等待全池任务完成；`p.wait_for(d)` / `p.wait_until(tp)` 带超时等待并返回 `bool`；`p.running()` 查询池是否尚未开始关闭；`p.thread_count()` 返回工作线程数。
+- **句柄等待与状态**：`task::wait()` 只等待当前任务而不取值；`task::ready()` 非阻塞查询是否已完成；`task::valid()` 检查句柄是否持有任务状态。
+- **关闭策略**：`shutdown(shutdown_policy::drain)` 排空退出（析构默认采用此策略）；`shutdown(shutdown_policy::discard)` 尽力丢弃排队任务并以取消语义终结其结果通道，同时等待运行中的任务结束。
+- **协作取消**：需要响应运行期取消时，`std::stop_token` 必须作为回调的**首个参数**（`[](std::stop_token st, Args...)`）。`task::request_stop()` 可取消尚未开跑的排队任务，或阻止尚未执行的组合子回调（`map` / `and_then` / `inspect`）运行，但不会沿组合子链向上游传播取消。
+- **优先级重载**：在 `basic_pool<priority>` 下，`submit(task_priority, ...)` 与 `execute(task_priority, ...)` 支持 `task_priority::{high, normal, low}`（见 [线程池配置](build.md#线程池配置)）。
+- **错误判别**：错误通道中的 `std::exception_ptr` 可用 `submit_error_of()`（提交期 `stopped` / `out_of_memory`）、`is_cancelled()`（`operation_cancelled`）与 `is_invalid_task()`（默认构造句柄或结果已被重复领取的 `invalid_task`）识别。
 
-池级 `wait()` / `shutdown()` 不可在本池任务体内调用。
-避免所有工作线程阻塞等待排队中的子任务，优先用组合子表达依赖；
-并行接口的嵌套等待会帮助执行本池任务。
+重入约束：池级 `wait()` 与 `shutdown()` 不可在本池任务体、`trace` 钩子、内联续延或任务捕获对象的析构函数中调用。
+避免所有工作线程同时阻塞等待排队中的子任务，优先用组合子表达依赖；并行接口（`parallel_map` / `parallel_for`）在工作线程内的嵌套等待会自动帮助执行本池任务。
+
+## P2300 (stdexec) 调度器
+
+可选头文件 `#include <nexus/execution.hpp>` 将任意 `basic_pool` 适配为 P2300 `scheduler`（不包含在 `<nexus/nexus.hpp>` 中，核心库保持零依赖，消费方需自行提供 `stdexec`）：
+
+```cpp
+#include <nexus/nexus.hpp>
+#include <nexus/execution.hpp>
+
+huxint::nexus::pool p;
+huxint::nexus::ex::pool_scheduler sched = huxint::nexus::ex::as_scheduler(p);
+auto [v] = stdexec::sync_wait(sched.schedule() | stdexec::then([] { return 42; })).value();
+```
+
+`as_scheduler(p)` 返回轻量值类型 `pool_scheduler<Pool>`（按池地址比较相等；池已关闭时完成信号走 `set_stopped()`，分配失败走 `set_error`）。
+与原生 `task` 组合子相比，接入 `stdexec` 可复用标准 sender/receiver 算法（`then`、`when_all`、`bulk` 等），但引入外部依赖，且 `stdexec::sync_wait` 会重抛异常而非通过 `std::expected` 返回错误。
 
 ## 架构
 

@@ -1,4 +1,4 @@
-// 同一源码可用两个版本的头文件分别编译. 计时覆盖调用到取得结果, 输出中位数.
+// 测量建池首结果、整数 iota 遍历、批量提交与结果汇合耗时中位数.
 #include <nexus/nexus.hpp>
 #include <algorithm>
 #include <chrono>
