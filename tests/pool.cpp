@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -220,14 +221,15 @@ TEST_SUITE("huxint.nexus") {
 
     TEST_CASE("shutdown_discard_drops_queued") {
         std::atomic<int> ran{0};
-        pool p({.threads = 1});
+        basic_pool<queue_cap<64, 256>> p({.threads = 1});
         tu::gate g;
         g.block_all(p, 1);
 
         for (int i = 0; i < 500; ++i) {
             p.execute([&ran]() noexcept { ran.fetch_add(1, std::memory_order_relaxed); });
         }
-        // 观察者排在 500 个任务之后: 丢弃按入队序进行, 它被取消终结之时整批已被丢弃
+        auto batch = p.submit_each(std::views::iota(0, 37), [&](int) { ++ran; });
+        // 观察者排在单项提交与整批接链之后, 其被取消时前面的队列已排空.
         auto observer = p.submit([] { return 0; });
 
         // discard 不等待排空, 但 join worker 前须先放行闸门
@@ -238,6 +240,13 @@ TEST_SUITE("huxint.nexus") {
 
         REQUIRE(!r.has_value());
         CHECK(is_cancelled(r.error()));
+        REQUIRE(batch);
+        REQUIRE(batch->size() == 37);
+        for (auto& t : *batch) {
+            const auto result = t.get();
+            REQUIRE(!result);
+            CHECK(is_cancelled(result.error()));
+        }
         CHECK(ran.load() == 0);
     }
 
@@ -258,6 +267,33 @@ TEST_SUITE("huxint.nexus") {
 
         REQUIRE(!r.has_value());
         CHECK(is_cancelled(r.error()));
+    }
+
+    TEST_CASE("discard_cancels_late_publication_on_a_new_lane") {
+        tu::deadlock_watchdog wd(10s, "discard waiting for publication");
+        std::latch admitted{1}, publish{1};
+        trace_hooks hooks;
+        hooks.on_enqueue = [&](trace_event e) noexcept {
+            if (e.priority == task_priority::high) {
+                admitted.count_down();
+                publish.wait();
+            }
+        };
+        basic_pool<priority, trace> p({.threads = 1, .hooks = std::move(hooks)});
+        tu::gate occupied;
+        occupied.block_all(p, 1);
+        auto observer = p.submit([] {});
+        task<void> late;
+        std::jthread submitter([&] { late = p.submit(task_priority::high, [] {}); });
+        admitted.wait();
+        std::jthread closer([&] { p.shutdown(shutdown_policy::discard); });
+        observer.wait(); // 排空者已扫描过普通优先级队列.
+        publish.count_down();
+        submitter.join();
+        auto result = late.get();
+        occupied.release();
+        REQUIRE(!result);
+        CHECK(is_cancelled(result.error()));
     }
 
     // 回归: 节点回收后 discard 钩子必须清除. 钩子只服务于"从未执行"的节点,
@@ -762,7 +798,10 @@ TEST_SUITE("huxint.nexus") {
         };
         {
             basic_pool<trace> p({.threads = 4, .hooks = std::move(hooks)});
-            for (std::uint64_t i = 0; i + 1 < n; ++i) {
+            constexpr std::uint64_t batch_size = 37;
+            REQUIRE(p.submit_each(std::views::iota(std::uint64_t{0}, batch_size),
+                                  [](std::uint64_t) {}).has_value());
+            for (std::uint64_t i = batch_size; i + 1 < n; ++i) {
                 REQUIRE(p.execute([]() noexcept {}).has_value());
             }
             REQUIRE(p.execute([&p]() noexcept {

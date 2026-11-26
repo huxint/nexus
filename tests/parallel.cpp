@@ -3,9 +3,11 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <forward_list>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <ranges>
@@ -799,6 +801,19 @@ TEST_SUITE("huxint::nexus.parallel.bulk") {
         REQUIRE(!r);
         CHECK_THROWS_AS(std::rethrow_exception(r.error()), std::ios_base::failure);
         CHECK(ran == 0);
+    }
+
+    TEST_CASE("integer_iota_keeps_start_type_and_value_category") {
+        pool p({.threads = 3});
+        std::array<std::atomic<int>, 9> visits{};
+        REQUIRE(parallel_for(p, std::views::iota(-4, 5L), [&](int&& x) {
+            ++visits.at(static_cast<std::size_t>(x + 4));
+        }));
+        constexpr auto end = std::numeric_limits<unsigned long long>::max();
+        REQUIRE(parallel_for(p, std::views::iota(end - 9, end), [&](unsigned long long&& x) {
+            ++visits.at(static_cast<std::size_t>(x - (end - 9)));
+        }));
+        CHECK(std::ranges::all_of(visits, [](auto& count) { return count.load() == 2; }));
     }
 
     TEST_CASE("non_contiguous_forward_elements_are_borrowed") {

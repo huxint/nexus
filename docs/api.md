@@ -19,6 +19,7 @@
 | `parallel_map_chunked` / `parallel_for_chunked` | 按 `grain` 分块，回调接收子区间视图 |
 
 `parallel_for` 自动安排调度，单个元素抛出异常后仍会处理其余元素。
+连续区间可直接访问元素，机器字范围内的整数 `std::views::iota` 可由工作线程按下标生成。
 需要按子区间处理或每块返回一个结果时使用 `*_chunked`；`grain` 决定回调看到的块大小，
 省略时取池线程数。
 

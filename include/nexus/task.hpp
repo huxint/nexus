@@ -124,8 +124,7 @@ namespace huxint::nexus {
             static constexpr std::size_t sbo_bytes = 128 - 2 * sizeof(void*);
             using body_t = sbo_function<sbo_bytes, void(bool), alignof(std::max_align_t)>;
 
-            /// 侵入式链接: 归属全局队列溢出链或 worker 空闲链时的后继. 节点
-            /// 同一时刻只在一处, 两种归属共用一个字段
+            /// 批量提交暂存、全局队列溢出与空闲节点复用此链接, 每个节点同时只在一条链上.
             task_node* next = nullptr;
             /// 任务闭包. 实参 run: true = 执行; false = 从未执行即被丢弃(关闭
             /// discard / 提交被拒), 持有结果通道的闭包据此以取消语义终结之 -
@@ -145,37 +144,53 @@ namespace huxint::nexus {
         /// 不用虚函数是为了让节点保持平凡布局, 并省去 vptr 与虚析构的间接开销
         struct cont_node {
             cont_node* next = nullptr;
-            /// 永不抛出: 一切失败进入子状态错误通道
-            void (*invoke)(cont_node* self, void* parent_state) noexcept = nullptr;
-            /// 以正确派生类型销毁自身(避免虚析构开销)
-            void (*destroy)(cont_node* self) noexcept = nullptr;
+            /// 运行并销毁节点. 一切失败进入子状态错误通道.
+            void (*consume)(cont_node* self, void* parent_state) noexcept = nullptr;
         };
 
         /// 组合子续延节点基座: 构造时把 Derived::run 绑定到类型擦除入口
         template <typename ParentState, typename Derived>
         struct cont_impl : cont_node {
             cont_impl() noexcept {
-                invoke = [](cont_node* self, void* p) noexcept {
-                    static_cast<Derived*>(self)->run(*static_cast<ParentState*>(p));
+                consume = [](cont_node* self, void* p) noexcept {
+                    auto* node = static_cast<Derived*>(self);
+                    node->run(*static_cast<ParentState*>(p));
+                    delete node;
                 };
-                destroy = [](cont_node* self) noexcept { delete static_cast<Derived*>(self); };
             }
         };
 
-        /// 挂接续延; 父任务已完成则立即内联执行并销毁节点
-        template <typename State, typename Node>
-        void attach_or_run(State& st, Node* n) noexcept {
+        /// 挂接可能尚未完成的父任务. 入链竞争失败时调用方执行节点.
+        template <typename Node, typename State, typename... Args>
+        [[nodiscard]]
+        bool attach_pending(State& st, Args&&... args) {
+            auto* n = new (std::nothrow) Node{{}, std::forward<Args>(args)...};
+            if (!n) {
+                return false;
+            }
             if (!st.attach(n)) {
                 n->run(st);
                 delete n;
             }
+            return true;
+        }
+
+        template <typename Node, typename State, typename... Args>
+        [[nodiscard]]
+        bool attach_or_run(State& st, Args&&... args) {
+            if (st.is_done()) {
+                Node node{{}, std::forward<Args>(args)...};
+                node.run(st);
+                return true;
+            }
+            return attach_pending<Node>(st, std::forward<Args>(args)...);
         }
 
         /// 前置声明: 深度守卫基础设施的签名需要(定义在下方)
         template <typename T>
         class shared_state;
 
-        /// 续延链深度守卫: finish -> invoke -> run -> dst->finish() 是递归,
+        /// 续延链深度守卫: finish -> consume -> run -> dst->finish() 是递归,
         /// 栈深与 map/inspect 链长线性相关, 长链爆栈. 深度超限时把子状态的
         /// finish 登记到待重放队列, 由最外层 finish 的收尾在同线程排空
         /// (trampoline): 每次重放从浅深度重新进入, 栈深有界; 队列元素持
@@ -223,7 +238,7 @@ namespace huxint::nexus {
         /// 登记需分配, 失败(bad_alloc)时退回内联 - 本路径及上游全链 noexcept,
         /// 逃逸的异常只会 terminate 并丢失结果值; OOM 下栈深风险是较小恶
         template <typename T>
-        void finish_or_defer(std::shared_ptr<shared_state<T>> st) noexcept {
+        void finish_or_defer(const std::shared_ptr<shared_state<T>>& st) noexcept {
             if (cont_depth >= cont_depth_limit) [[unlikely]] {
                 try {
                     pending_finishes().push_back(pending_finish{
@@ -326,30 +341,25 @@ namespace huxint::nexus {
 
             /// 完成路径(任务体外壳恰好调用一次)
             void finish() noexcept {
+                const auto observers = completion_.exchange(complete, std::memory_order_release);
+                NEXUS_CONTRACT_ASSERT((observers & complete) == 0);
+                if (observers & has_waiters) {
+                    completion_.notify_all();
+                }
+                if (!(observers & has_continuations)) {
+                    return;
+                }
                 // 续延链是 Treiber 栈, 以哨兵值封口: exchange 一步既取走全链
                 // 又拒绝后来的 attach, 无需互斥. acq_rel 使 attach 侧看到
                 // 封口时, 本状态的结果/异常/取消字段已然可见
                 cont_node* list = conts_.exchange(closed(), std::memory_order_acq_rel);
-                // 每个状态恰有一个完成方(任务体 / 丢弃收尾 / 独占 dst 的续延),
-                // 封口值不是链表, 二次 finish 会把它当链遍历
-                NEXUS_CONTRACT_ASSERT(list != closed());
-                done_.store(1, std::memory_order_release);
-                // 等待者自计数: 无人等待时连库内的等待者查表都免掉
-                // (Dekker 配对: 等待方先登记再复查 done_, 见 wait_done)
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                if (waiters_.load(std::memory_order_acquire) != 0) [[unlikely]] {
-                    done_.notify_all();
-                }
                 if (!list) {
-                    // 无续延(常态): 深度计数与待重放队列都无须触碰 - 待重放项
-                    // 只在续延帧内登记, 且由登记它的最外层帧负责排空
-                    return;
+                    return; // 已登记的 attach 尚未入链, 由它在看到封口时内联运行.
                 }
                 ++cont_depth; // 本帧的续延以内联深度计(见 cont_depth_limit)
                 while (list) {
                     cont_node* n = std::exchange(list, list->next);
-                    n->invoke(n, static_cast<void*>(this));
-                    n->destroy(n); // 续延节点一次性消耗
+                    n->consume(n, static_cast<void*>(this));
                 }
                 --cont_depth;
                 if (cont_depth == 0) {
@@ -362,6 +372,11 @@ namespace huxint::nexus {
             /// 附加续延; 若已完成返回 false(调用方需立即内联执行)
             [[nodiscard]]
             bool attach(cont_node* c) noexcept {
+                // 先登记再入链. 若完成方已离场, acquire 接收结果并交回调用者执行.
+                // 若登记在先, 完成方必封链, 下面的 CAS 与封口决定由谁执行续延.
+                if (completion_.fetch_or(has_continuations, std::memory_order_acquire) & complete) {
+                    return false;
+                }
                 cont_node* head = conts_.load(std::memory_order_acquire);
                 do {
                     if (head == closed()) {
@@ -407,25 +422,19 @@ namespace huxint::nexus {
 
             [[nodiscard]]
             bool is_done() const noexcept {
-                return done_.load(std::memory_order_acquire) != 0;
+                return (completion_.load(std::memory_order_acquire) & complete) != 0;
             }
 
             void wait_done() const {
-                // 注意形态: acquire 观测必须发生在本线程的循环条件里
-                // libstdc++ 的 wait 唤醒重载不保证携带 acquire 序(TSan 实证缺边),
-                // 若依赖其内部重载读取, 将看不到 finish 所发布的值/异常/取消字段
-                if (done_.load(std::memory_order_acquire) != 0) [[likely]] {
+                if (is_done()) [[likely]] {
                     return;
                 }
-                // 登记 -> 栅栏 -> 复查: 与 finish 的"发布 -> 栅栏 -> 读登记"
-                // 构成 Dekker 配对. 复查漏看完成则对方必已看到本次登记,
-                // 从而照常 notify; 反之 wait(0) 见 done_ 非零即刻返回
-                waiters_.fetch_add(1, std::memory_order_relaxed);
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                while (done_.load(std::memory_order_acquire) == 0) {
-                    done_.wait(0, std::memory_order_acquire);
+                auto observed = completion_.fetch_or(has_waiters, std::memory_order_acquire) |
+                                has_waiters;
+                while (!(observed & complete)) {
+                    completion_.wait(observed, std::memory_order_relaxed);
+                    observed = completion_.load(std::memory_order_acquire);
                 }
-                waiters_.fetch_sub(1, std::memory_order_release);
             }
 
             /// 取走结果. 错误可重复观测; 成功值恰好一次, 再次领取以 invalid_task 标记
@@ -454,11 +463,11 @@ namespace huxint::nexus {
             }
 
             std::atomic<cont_node*> conts_{nullptr};
-            std::atomic<std::uint32_t> done_{0};
-            mutable std::atomic<std::uint32_t> waiters_{0};
-            std::stop_source source_{std::nostopstate};
+            enum : std::uint32_t { complete = 1, has_waiters = 2, has_continuations = 4 };
+            mutable std::atomic<std::uint32_t> completion_{0};
             std::atomic<bool> stop_{false};
             std::atomic<bool> consumed_{false};
+            std::stop_source source_{std::nostopstate};
             std::exception_ptr exc_ = nullptr;
             [[no_unique_address]] value_slot<T> value_;
         };
@@ -466,7 +475,8 @@ namespace huxint::nexus {
         template <typename T>
         [[nodiscard]]
         std::shared_ptr<shared_state<T>> make_state() {
-            return std::make_shared<shared_state<T>>(); // bad_alloc 由边界捕获
+            // 元数据由成员初始化器就位, 值槽留给任务构造结果时写入.
+            return std::make_shared_for_overwrite<shared_state<T>>();
         }
 
         /// 续延的共同骨架: 父任务失败(异常或取消)原样转交 on_error; 成功则
@@ -555,7 +565,7 @@ namespace huxint::nexus {
                         }
                     },
                     [&](std::exception_ptr e) { dst->set_exception(std::move(e)); });
-                finish_or_defer(std::move(dst));
+                finish_or_defer(dst);
             }
         };
 
@@ -572,7 +582,7 @@ namespace huxint::nexus {
                         dst->emplace_value(std::move(v)...);
                     },
                     [&](std::exception_ptr e) { dst->set_exception(std::move(e)); });
-                finish_or_defer(std::move(dst));
+                finish_or_defer(dst);
             }
         };
 
@@ -596,14 +606,14 @@ namespace huxint::nexus {
                         src,
                         [&](auto&&... v) { dst->emplace_value(std::forward<decltype(v)>(v)...); },
                         [&](std::exception_ptr e) { dst->set_exception(std::move(e)); });
-                    finish_or_defer(std::move(dst));
+                    finish_or_defer(dst);
                 }
             };
 
             void run(ParentState& parent) noexcept {
                 auto fail = [&](std::exception_ptr e) {
                     dst->set_exception(std::move(e));
-                    finish_or_defer(std::move(dst));
+                    finish_or_defer(dst);
                 };
                 std::shared_ptr<inner_state_t> inner;
                 if (!deliver(
@@ -618,11 +628,9 @@ namespace huxint::nexus {
                 if (!inner) {
                     return fail(invalid_task_error()); // 绑定返回了无效任务
                 }
-                auto* n = new (std::nothrow) forward{{}, dst};
-                if (!n) {
+                if (!attach_or_run<forward>(*inner, dst)) {
                     return fail(std::make_exception_ptr(std::bad_alloc{}));
                 }
-                attach_or_run(*inner, n); // 本状态的完成绑定到内层任务完成
             }
         };
 
@@ -660,8 +668,8 @@ namespace huxint::nexus {
                         dst_->set_exception(std::current_exception());
                     }
                 }
-                // remaining_ 归零仅一次, dst_ 由本分支独占: 移交守卫入口
-                finish_or_defer(std::move(dst_));
+                // remaining_ 归零仅一次, 本分支负责完成 dst_.
+                finish_or_defer(dst_);
             }
 
         private:
@@ -703,11 +711,27 @@ namespace huxint::nexus {
 
         public:
             when_all_range_core(std::shared_ptr<shared_state<result_t>> d, std::size_t n)
-                : dst_(std::move(d)), remaining_(n) {
+                : dst_(std::move(d)) {
                 if constexpr (!std::is_void_v<T>) {
-                    slots_ = std::make_unique<value_slot<T>[]>(n);
-                    size_ = n;
+                    values_.reserve(n);
                 }
+            }
+
+            // 首个未完成任务之前, 只有调用线程领取结果, 可以直接按序写入最终向量.
+            void append_ready(shared_state<T>& parent) noexcept {
+                deliver(parent, [&](auto&&... v) {
+                    if constexpr (!std::is_void_v<T>) {
+                        values_.emplace_back(std::forward<decltype(v)>(v)...);
+                    }
+                }, [&](std::exception_ptr e) { record_error(std::move(e)); });
+            }
+
+            void start_async(std::size_t count) {
+                if constexpr (!std::is_void_v<T>) {
+                    slots_ = std::make_unique<value_slot<T>[]>(count);
+                    size_ = count;
+                }
+                remaining_.store(count, std::memory_order_relaxed);
             }
 
             void record_error(std::exception_ptr e) noexcept {
@@ -716,15 +740,21 @@ namespace huxint::nexus {
                 }
             }
 
-            template <typename V>
-            void put(std::size_t i, V&& v) noexcept(std::is_nothrow_move_constructible_v<V>) {
-                slots_[i].emplace(std::forward<V>(v));
+            void deposit(shared_state<T>& parent, std::size_t i) noexcept {
+                deliver(parent, [&](auto&&... v) {
+                    if constexpr (!std::is_void_v<T>) {
+                        slots_[i].emplace(std::forward<decltype(v)>(v)...);
+                    }
+                }, [&](std::exception_ptr e) { record_error(std::move(e)); });
             }
 
-            void settle_one() noexcept {
-                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
-                    return;
+            void settle(std::size_t count) noexcept {
+                if (remaining_.fetch_sub(count, std::memory_order_acq_rel) == count) {
+                    finish();
                 }
+            }
+
+            void finish() noexcept {
                 if (errored_.load(std::memory_order_relaxed)) {
                     dst_->set_exception(std::move(first_err_));
                 } else {
@@ -732,27 +762,27 @@ namespace huxint::nexus {
                         if constexpr (std::is_void_v<T>) {
                             dst_->emplace_value();
                         } else {
-                            std::vector<T> out;
-                            out.reserve(size_);
                             for (std::size_t i = 0; i < size_; ++i) {
-                                out.push_back(slots_[i].take());
+                                values_.push_back(slots_[i].take());
                             }
-                            dst_->emplace_value(std::move(out));
+                            dst_->emplace_value(std::move(values_));
                         }
                     } catch (...) {
                         dst_->set_exception(std::current_exception());
                     }
                 }
-                finish_or_defer(std::move(dst_));
+                finish_or_defer(dst_);
             }
 
         private:
             struct no_slots {};
 
             std::shared_ptr<shared_state<result_t>> dst_;
-            std::atomic<std::size_t> remaining_;
+            std::atomic<std::size_t> remaining_{0};
             std::atomic<bool> errored_{false};
             std::exception_ptr first_err_;
+            [[no_unique_address]] std::conditional_t<std::is_void_v<T>, no_slots, std::vector<T>>
+                values_;
             [[no_unique_address]]
             std::conditional_t<std::is_void_v<T>, no_slots, std::unique_ptr<value_slot<T>[]>>
                 slots_;
@@ -766,15 +796,8 @@ namespace huxint::nexus {
             std::size_t index;
 
             void run(ParentState& parent) noexcept {
-                deliver(
-                    parent,
-                    [&](auto&&... v) {
-                        if constexpr (sizeof...(v) != 0) {
-                            core->put(index, std::forward<decltype(v)>(v)...);
-                        }
-                    },
-                    [&](std::exception_ptr e) { core->record_error(std::move(e)); });
-                core->settle_one();
+                core->deposit(parent, index);
+                core->settle(1);
             }
         };
 
@@ -888,23 +911,20 @@ namespace huxint::nexus {
         /// 节点 nothrow 分配 -> 挂接(父任务已完成则立即内联执行) -> 返回子任务
         template <typename U, typename Node, typename... A>
         task<U> attach_cont(A&&... a) {
-            if (!st_) [[unlikely]] {
+            const auto parent = st_; // 用户 callable 的构造或调用可重置源句柄.
+            if (!parent) [[unlikely]] {
                 return task<U>{};
             }
             try {
                 auto child = detail::make_state<U>();
-                // 已完成的父状态无需发布续延: 栈上运行免去一次节点分配.
-                // acquire 完成观测提供结果可见性; claim 仍裁决并发领取.
-                if (st_->is_done()) {
-                    Node node{{}, child, std::forward<A>(a)...};
-                    node.run(*st_);
-                    return task<U>{std::move(child)};
+                if (parent->is_done()) {
+                    Node node{{}, std::move(child), std::forward<A>(a)...};
+                    node.run(*parent);
+                    return task<U>{std::move(node.dst)};
                 }
-                auto* n = new (std::nothrow) Node{{}, child, std::forward<A>(a)...};
-                if (!n) {
+                if (!detail::attach_pending<Node>(*parent, child, std::forward<A>(a)...)) {
                     return detail::failed_task<U>(std::make_exception_ptr(std::bad_alloc{}));
                 }
-                detail::attach_or_run(*st_, n);
                 return task<U>{std::move(child)};
             } catch (...) {
                 // make_state 的 bad_alloc, 或 f 拷贝/移动进节点时的用户异常:
@@ -960,13 +980,11 @@ namespace huxint::nexus {
                     if (!st) [[unlikely]] {
                         return miss(invalid_task_error()); // 无效入参: 具名标记沉淀, 不解引用
                     }
-                    auto* node = new (std::nothrow)
-                        detail::deposit_cont<I, detail::shared_state<Ts...[I]>, core_t>{{}, core};
-                    if (!node) {
+                    using node = detail::deposit_cont<I, detail::shared_state<Ts...[I]>, core_t>;
+                    if (!detail::attach_or_run<node>(*st, core)) {
                         // 单槽 OOM 降级为该槽失败, 不放大为整批失败
                         return miss(std::make_exception_ptr(std::bad_alloc{}));
                     }
-                    detail::attach_or_run(*st, node);
                 };
                 [&]<std::size_t... I>(std::index_sequence<I...>) {
                     (attach_one.template operator()<I>(ts...[I]), ...);
@@ -1002,23 +1020,37 @@ namespace huxint::nexus {
             }
             using core_t = detail::when_all_range_core<T>;
             auto core = std::make_shared<core_t>(dst, n);
-            std::size_t i = 0;
+            std::size_t prefix = 0;
+            std::size_t suffix = 0;
+            std::size_t inline_count = 0;
             for (auto&& t : tasks) {
                 auto st = detail::task_access::release(std::move(t));
-                const std::size_t index = i++;
+                const bool ready = st && st->is_done();
+                if (suffix == 0) {
+                    if (ready) {
+                        core->append_ready(*st);
+                        ++prefix;
+                        continue;
+                    }
+                    core->start_async(n - prefix);
+                }
+                const std::size_t index = suffix++;
+                using node = detail::range_deposit_cont<detail::shared_state<T>, core_t>;
                 if (!st) [[unlikely]] {
                     core->record_error(invalid_task_error());
-                    core->settle_one();
+                } else if (ready) {
+                    core->deposit(*st, index);
+                } else if (detail::attach_pending<node>(*st, core, index)) {
                     continue;
-                }
-                auto* node = new (std::nothrow)
-                    detail::range_deposit_cont<detail::shared_state<T>, core_t>{{}, core, index};
-                if (!node) {
+                } else {
                     core->record_error(std::make_exception_ptr(std::bad_alloc{}));
-                    core->settle_one();
-                    continue;
                 }
-                detail::attach_or_run(*st, node);
+                ++inline_count;
+            }
+            if (suffix == 0) {
+                core->finish();
+            } else if (inline_count != 0) {
+                core->settle(inline_count);
             }
             return task<result_t>{std::move(dst)};
         } catch (...) { // make_state / 汇合核心的 bad_alloc

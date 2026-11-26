@@ -16,11 +16,11 @@ namespace huxint::nexus::detail {
      * 单纯的有界环在满时只有两条出路: 拒绝, 或让生产者阻塞等空槽(背压).
      * 背压会把队列深度直接摊到提交延迟的尾部(P99 爆炸), 并且在 worker 内嵌套
      * 提交时可能自锁 - 所有 worker 都在等空槽, 就没人消费了. 故本队列取
-     * **不因容量拒绝, 不等待空槽**: 环满即转入溢出链
+     * **不因容量拒绝, 不等待空槽**: 单项提交在环满时转入溢出链, 已串好的批次直接接链
      *
      * **为什么溢出链不分配内存**
-     * 溢出链复用节点自身的 `next` 指针串成侵入式单链表. 一个节点在任一时刻
-     * 只可能处于"环 / 溢出链 / 空闲链"三者之一, 链接字段不会同时被两方使用.
+     * 溢出链复用节点自身的 `next` 指针串成侵入式单链表. 提交方在发布时
+     * 移交节点所有权, 此后队列可独占链接字段, 直至该节点出队.
      * 因此队列扩容的边际内存开销为零 - 节点本来就存在
      *
      * **保序**
@@ -35,8 +35,8 @@ namespace huxint::nexus::detail {
      * 故此处的**强保证是"不丢, 不重"**, 顺序为最大努力
      *
      * **争用**
-     * 稳态下溢出链恒空, push/pop 全部落在无锁环上, 自旋锁一次也不会被摸到.
-     * 只有积压真的超过 RingCap 时才进入加锁路径, 且临界区被 REFILL_BATCH 限长.
+     * 链空时单节点的 push/pop 都走无锁环. 整批接链只改首尾指针,
+     * 出队时的回填量由 REFILL_BATCH 限长.
      *
      * @tparam Node    任务节点类型, 须提供 `Node* next` 成员
      * @tparam RingCap 环容量(2 的幂)
@@ -61,7 +61,20 @@ namespace huxint::nexus::detail {
                     return;
                 }
             }
-            push_overflow(n);
+            n->next = nullptr;
+            push_list(n, n, 1);
+        }
+
+        /// 将预先串好的非空批次追加到链尾. last->next 须为空.
+        void push_list(Node* first, Node* last, std::size_t count) noexcept {
+            std::scoped_lock g{lock_};
+            if (tail_) {
+                tail_->next = first;
+            } else {
+                head_ = first;
+            }
+            tail_ = last;
+            overflow_size_.fetch_add(count, std::memory_order_release);
         }
 
         /// 出队; 空则返回 nullptr
@@ -101,19 +114,6 @@ namespace huxint::nexus::detail {
         }
 
     private:
-        void push_overflow(Node* n) noexcept {
-            std::scoped_lock g{lock_};
-            n->next = nullptr;
-            if (tail_) {
-                tail_->next = n;
-            } else {
-                head_ = n;
-            }
-            tail_ = n;
-            // 必须在解锁前发布: 生产者的无锁预检据此决定是否绕开环
-            overflow_size_.fetch_add(1, std::memory_order_release);
-        }
-
         /// 取走溢出链头, 并顺带把接下来的一批搬回环
         /// @return 最老的那个节点; 若竞争中已被别的消费者取空则 nullptr
         [[nodiscard]]

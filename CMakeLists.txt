@@ -64,6 +64,10 @@ add_executable(nexus_allocation_bench benchmarks/allocation_bench.cpp)
 target_link_libraries(nexus_allocation_bench PRIVATE nexus)
 nexus_own_compile_options(nexus_allocation_bench)
 
+add_executable(nexus_core_bench benchmarks/core_bench.cpp)
+target_link_libraries(nexus_core_bench PRIVATE nexus)
+nexus_own_compile_options(nexus_core_bench)
+
 # oneTBB: 系统包引入(未随仓库分发), 未找到时跳过 TBB 对比行
 find_package(TBB CONFIG QUIET)
 if(TBB_FOUND)

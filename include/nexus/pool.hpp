@@ -148,6 +148,7 @@ namespace huxint::nexus {
         static_assert(NODE_CACHE_CAP >= NODE_BATCH);
         // 总环容量分摊到分片, 每片至少两个槽; 每个外部线程固定路由到一片.
         static constexpr std::size_t GLOBAL_LANES = std::min<std::size_t>(GLOBAL_CAP / 2, 8);
+        static constexpr std::size_t GLOBAL_LANE_CAP = GLOBAL_CAP / GLOBAL_LANES;
         static constexpr std::size_t GLOBAL_ROTATE_PROBES = 16;
         static constexpr std::size_t GLOBAL_BATCH = std::min<std::size_t>(LOCAL_CAP, 8);
         /// stopping 置位后 worker 嵌套提交的放行预算: 防"自适应派生"型任务
@@ -157,10 +158,11 @@ namespace huxint::nexus {
         static constexpr std::int64_t DRAIN_NESTED_BUDGET = 4'000'000;
         static constexpr int PAUSE_BATCH = 16; ///< 每轮探测间的让核步长
         static constexpr std::size_t MAX_THREADS = 65536;
-        /// idle_state_ 的两个计数单位(高 32 位自旋者, 低 32 位睡眠者);
-        /// worker 数不超过 MAX_THREADS, 两侧计数均不可能溢出各自的 32 位
+        /// 高 32 位计自旋者, 低 31 位计睡眠者, 第 31 位登记 discard 等待者.
+        /// MAX_THREADS 使两侧计数不会进位到其他字段.
         static constexpr std::uint64_t SPINNER_UNIT = std::uint64_t{1} << 32;
         static constexpr std::uint64_t SLEEPER_UNIT = 1;
+        static constexpr std::uint64_t DISCARD_WAITER = std::uint64_t{1} << 31;
         /// 外部线程共享固定数量的分片; worker 的分片单独分配, 不与生产者碰撞.
         static constexpr std::size_t EXTERNAL_CELLS = 256;
 
@@ -170,7 +172,7 @@ namespace huxint::nexus {
         }
         [[nodiscard]]
         static constexpr std::uint64_t sleeper_count(std::uint64_t s) noexcept {
-            return s & 0xFFFF'FFFFull;
+            return s & (DISCARD_WAITER - 1);
         }
 
         /// 需扫描的记账单元数: worker 单元 + 已分配出去的外部分片. 外部线程
@@ -224,8 +226,14 @@ namespace huxint::nexus {
         }
 
         using node_t = detail::task_node;
-        using gq_t = detail::global_queue<node_t, GLOBAL_CAP / GLOBAL_LANES>;
-        using global_array_t = std::array<gq_t, LEVELS * GLOBAL_LANES>;
+        using gq_t = detail::global_queue<node_t, GLOBAL_LANE_CAP>;
+        // 位图记录哪些队列已构造. 队列析构平凡, 归还存储时可一并结束其生命周期.
+        static_assert(std::is_trivially_destructible_v<gq_t>);
+        union global_lane_storage {
+            gq_t queue;
+            global_lane_storage() noexcept {} // 由 global_lane 在首次使用时 construct_at.
+        };
+        using global_array_t = std::array<global_lane_storage, LEVELS * GLOBAL_LANES>;
         using worker_ctx_t = detail::worker_ctx<LEVELS, LOCAL_CAP, NODE_CACHE_CAP>;
         using node_pool_t = detail::mpmc_ring<node_t*, NODE_POOL_CAP / NODE_BATCH>;
         struct alignas(64) accounting_cell {
@@ -287,7 +295,9 @@ namespace huxint::nexus {
             ctxs_ = std::make_unique<worker_ctx_t[]>(n_threads_);
             node_pool_ = std::make_unique<node_pool_t>();
             producer_caches_ = std::make_unique<producer_cache[]>(EXTERNAL_CELLS);
-            globals_ = std::make_unique<global_array_t>();
+            // 预留全部地址, 先准备构造线程的普通优先级分片, 其余分片按需初始化.
+            globals_ = std::make_unique_for_overwrite<global_array_t>();
+            global_lane(external_cell() - n_threads_, level_of(task_priority::normal));
             cells_ = std::make_unique<accounting_cell[]>(n_threads_ + EXTERNAL_CELLS);
             try {
                 spawn_workers();
@@ -668,7 +678,7 @@ namespace huxint::nexus {
          * @brief 两阶段批量提交骨架(submit_each / execute_each 共用)
          *
          *  - 阶段一逐元素经 build(e) 构建节点(不入队), 构建期失败整体回滚,
-         *    无半成品; 先占位再建节点, 容器扩容抛出时没有游离的半成品;
+         *    无半成品; 用节点的 next 保存提交顺序, 回滚时沿链释放;
          *  - 阶段二整批一次登记, 仅 stopping 可败 - 此时整批以取消语义终结,
          *    无一入队; 获准则依序发布, 按批唤醒
          *
@@ -677,26 +687,32 @@ namespace huxint::nexus {
          */
         template <typename Rng, typename Build>
         std::expected<void, submit_error> emit_each(std::size_t self, Rng&& rng, Build&& build) {
-            std::vector<std::pair<node_t*, tracer_t>> staged;
-            // 构建抛出时的占位槽为空, 不在回收范围内
-            auto rollback = [&]() noexcept {
-                for (node_t* n : staged | std::views::keys) {
-                    if (n) {
-                        abandon(n);
-                    }
-                }
-            };
+            node_t* head = nullptr;
+            node_t* tail = nullptr;
+            std::size_t count = 0;
+            std::conditional_t<TRACE, std::vector<tracer_t>, std::monostate> tracers;
+            auto rollback = [&]() noexcept { destroy_batch(head); };
 
             try {
-                if constexpr (std::ranges::sized_range<Rng>) {
-                    staged.reserve(static_cast<std::size_t>(std::ranges::size(rng)));
+                if constexpr (TRACE && std::ranges::sized_range<Rng>) {
+                    tracers.reserve(static_cast<std::size_t>(std::ranges::size(rng)));
                 }
                 for (auto&& e : rng) {
-                    auto& slot = staged.emplace_back();
-                    slot = build(std::forward<decltype(e)>(e));
-                    if (!slot.first) [[unlikely]] {
+                    auto [node, tracer] = build(std::forward<decltype(e)>(e));
+                    if (!node) [[unlikely]] {
                         rollback();
                         return std::unexpected(submit_error::out_of_memory);
+                    }
+                    node->next = nullptr;
+                    if (tail) {
+                        tail->next = node;
+                    } else {
+                        head = node;
+                    }
+                    tail = node;
+                    ++count;
+                    if constexpr (TRACE) {
+                        tracers.push_back(tracer);
                     }
                 }
             } catch (const std::bad_alloc&) { // 容器扩容或闭包堆存储
@@ -707,17 +723,31 @@ namespace huxint::nexus {
                 throw;
             }
 
-            if (staged.empty()) {
+            if (!head) {
                 return {};
             }
-            if (auto ok = admit(self, staged.size(), rollback); !ok) {
+            if (auto ok = admit(self, count, rollback); !ok) {
                 return ok;
             }
             constexpr int level = level_of(task_priority::normal);
-            for (const auto& [node, tracer] : staged) {
-                publish(self, level, node, tracer);
+            if constexpr (!TRACE) {
+                if (self == no_worker && count > GLOBAL_LANE_CAP) {
+                    // 一个分片的环放不下整批时直接接链; 放得下的批次通过环边发边取.
+                    global_lane(detail::tls_external_cell, level).push_list(head, tail, count);
+                    notify_wake_n(count);
+                    return {};
+                }
             }
-            notify_wake_n(staged.size());
+            // worker 逐项发布到本地 deque; trace 钩子仍紧邻各自的入队.
+            for (std::size_t i = 0; head; ++i) {
+                node_t* node = std::exchange(head, head->next);
+                if constexpr (TRACE) {
+                    publish(self, level, node, tracers[i]);
+                } else {
+                    publish(self, level, node, {});
+                }
+            }
+            notify_wake_n(count);
             return {};
         }
 
@@ -953,7 +983,7 @@ namespace huxint::nexus {
          *    前者的线程必已(经 happens-before)看到后者(论证见 is_idle)
          *
          * @param self 调用线程的 worker 号(self_worker())
-         * @return 空 = 获准, 调用方随后逐个 publish 并自行唤醒; 非空 = submit_error
+         * @return 空 = 获准, 调用方随后发布节点并唤醒 worker; 非空 = submit_error
          */
         template <typename OnReject>
         std::expected<void, submit_error> admit(std::size_t self, std::size_t k,
@@ -992,13 +1022,22 @@ namespace huxint::nexus {
                 return;
             }
             // 外部提交或本地溢出进入全局队列, 环满时由溢出链承接.
-            const std::size_t lane =
-                (self == no_worker ? detail::tls_external_cell : self) & (GLOBAL_LANES - 1);
-            const std::uint32_t bit = std::uint32_t{1} << (level * GLOBAL_LANES + lane);
-            if ((global_used_.load(std::memory_order_relaxed) & bit) == 0) {
-                global_used_.fetch_or(bit, std::memory_order_release);
+            global_lane(self == no_worker ? detail::tls_external_cell : self, level).push(node);
+        }
+
+        gq_t& global_lane(std::size_t producer, int level) noexcept {
+            const std::size_t lane = producer & (GLOBAL_LANES - 1);
+            const auto index = level * GLOBAL_LANES + lane;
+            const std::uint32_t bit = std::uint32_t{1} << index;
+            auto& storage = (*globals_)[index];
+            if ((global_used_.load(std::memory_order_acquire) & bit) == 0) [[unlikely]] {
+                std::lock_guard lock{global_init_locks_[index]};
+                if (!(global_used_.load(std::memory_order_relaxed) & bit)) {
+                    std::construct_at(&storage.queue);
+                    global_used_.fetch_or(bit, std::memory_order_release);
+                }
             }
-            (*globals_)[level * GLOBAL_LANES + lane].push(node);
+            return storage.queue;
         }
 
         /// 调用者是否本池的 worker. 供 wait / shutdown 的前置契约使用:
@@ -1091,7 +1130,8 @@ namespace huxint::nexus {
             }
         }
 
-        void notify_wake() noexcept {
+        [[nodiscard]]
+        std::uint64_t idle_after_publish() noexcept {
             // 不丢唤醒协议(两侧 seq_cst 栅栏, Eigen/taskflow notifier 路数):
             // 生产者 push 后过栅栏再读闲置状态; worker 先登记(自旋者或睡眠者)
             // 再过栅栏复查队列. 两道 seq_cst 栅栏在全序 S 中必分先后:
@@ -1101,6 +1141,14 @@ namespace huxint::nexus {
             // 要么在自旋中扫到这个任务, 要么在入睡前的复查里扫到
             std::atomic_thread_fence(std::memory_order_seq_cst);
             const std::uint64_t s = idle_state_.load(std::memory_order_acquire);
+            if (s & DISCARD_WAITER) [[unlikely]] {
+                bump_idle();
+            }
+            return s;
+        }
+
+        void notify_wake() noexcept {
+            const auto s = idle_after_publish();
             if (spinner_count(s) == 0 && sleeper_count(s) != 0) {
                 wake_gen_.fetch_add(1, std::memory_order_release);
                 wake_gen_.notify_one(); // 单任务只唤醒一个 worker, 避免 notify_all 惊群
@@ -1115,8 +1163,7 @@ namespace huxint::nexus {
                 notify_wake();
                 return;
             }
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            const std::uint64_t s = idle_state_.load(std::memory_order_acquire);
+            const auto s = idle_after_publish();
             const std::uint64_t sleepers = sleeper_count(s);
             const std::uint64_t spinners = spinner_count(s);
             if (sleepers == 0 || n <= spinners) {
@@ -1199,7 +1246,7 @@ namespace huxint::nexus {
                     return n;
                 }
             }
-            return new (std::nothrow) node_t{};
+            return new (std::nothrow) node_t;
         }
 
         template <std::size_t Capacity>
@@ -1368,7 +1415,7 @@ namespace huxint::nexus {
         node_t* acquire_global(std::size_t idx, int level, std::size_t queue) noexcept {
             auto& self = ctxs_[idx];
             std::array<node_t*, GLOBAL_BATCH> batch;
-            if (const auto count = (*globals_)[queue].pop_batch(batch); count != 0) {
+            if (const auto count = (*globals_)[queue].queue.pop_batch(batch); count != 0) {
                 // 单 worker 保持 FIFO; 多 worker 将较早的任务放在窃取端,
                 // 使分治任务的大分支能及时分配给其他线程.
                 for (std::size_t i = 1; i < count; ++i) {
@@ -1455,14 +1502,22 @@ namespace huxint::nexus {
             return static_cast<std::size_t>((static_cast<std::uint64_t>(r) * n) >> 32);
         }
 
+        template <typename F>
+        void for_each_active_global(F&& visit) noexcept {
+            auto used = global_used_.load(std::memory_order_acquire);
+            while (used != 0) {
+                const auto index = std::countr_zero(used);
+                used &= used - 1;
+                visit((*globals_)[index].queue);
+            }
+        }
+
         // 最后的自旋者可能刚从别人的队列取走任务, 余项仍需睡眠中的 worker 接手.
         [[gnu::noinline]]
         void wake_queued_workers() noexcept {
             std::size_t queued = 0;
+            for_each_active_global([&](const gq_t& q) { queued += q.size_approx(); });
             for (int lv = 0; lv < LEVELS; ++lv) {
-                for (std::size_t lane = 0; lane < GLOBAL_LANES; ++lane) {
-                    queued += (*globals_)[lv * GLOBAL_LANES + lane].size_approx();
-                }
                 for (std::size_t i = 0; i < n_threads_; ++i) {
                     queued += ctxs_[i].local[lv].size_approx();
                 }
@@ -1477,10 +1532,14 @@ namespace huxint::nexus {
         /// stopping 置位后新提交必然被拒, 但"已越过拒绝检查"的在途提交仍可能
         /// 稍后才落队. 若只扫一轮, 这类节点会滞留队列: pending 永不归零,
         /// 之后一切 wait 都将悬挂. 故循环排空直至"队列空且计数归零"连续成立
-        /// 两轮 - 提交路径为此零开销, 关闭路径多绕几轮即可收敛
+        /// 两轮. 发布方在看到排空者登记时推进空闲代际.
         void drop_all_queued() noexcept {
             // 排空期间挂在空闲代际上等在途工作: 登记为等待者, worker 才会通告
             const idle_waiter registered{*this};
+            // 一个已登记的提交可能还在初始化分片或执行 on_enqueue. 与发布方配对,
+            // 让排空者也能被新入队的工作唤醒, 即使所有 worker 都被用户任务占用.
+            idle_state_.fetch_or(DISCARD_WAITER, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             // 每个被丢弃的任务在结果通道终结、捕获析构后发布完成.
             const std::size_t cell = external_cell();
             auto account_drop = [this, cell](node_t* n) noexcept {
@@ -1490,13 +1549,14 @@ namespace huxint::nexus {
 
             int quiet_rounds = 0;
             while (quiet_rounds < 2) {
+                const auto generation = idle_gen_.load(std::memory_order_acquire);
                 std::size_t got = 0;
-                for (auto& queue : *globals_) {
+                for_each_active_global([&](gq_t& queue) {
                     while (auto* n = queue.pop()) {
                         account_drop(n);
                         ++got;
                     }
-                }
+                });
                 // 他人的 CL deque 只能经由 steal 清空
                 for (std::size_t i = 0; i < n_threads_; ++i) {
                     for (int lv = 0; lv < LEVELS; ++lv) {
@@ -1513,18 +1573,11 @@ namespace huxint::nexus {
                 } else {
                     quiet_rounds = 0;
                     if (got == 0) {
-                        // 计数由在途工作持有: 挂在空闲代际上而非 yield 空转 -
-                        // 后者在 discard 期长任务跑着时会烧满整个任务时长.
-                        // 复检后仍非零才睡(已登记为等待者, 归零方必经
-                        // announce_idle 推代际, 不会睡过终点); 虚假唤醒由外层
-                        // 轮次结构容忍
-                        const std::uint32_t g = idle_gen_.load(std::memory_order_acquire);
-                        if (!is_idle()) {
-                            idle_gen_.wait(g);
-                        }
+                        idle_gen_.wait(generation);
                     }
                 }
             }
+            idle_state_.fetch_and(~DISCARD_WAITER, std::memory_order_relaxed);
         }
 
         void flush_freelists() noexcept {
@@ -1556,10 +1609,9 @@ namespace huxint::nexus {
         /// 挂在 idle_gen_ 上等全池空闲的线程数(wait / 关闭排空). 与代际同行:
         /// 二者都只在等待与通告时触碰, 任务的提交/完成路径不读不写
         mutable std::atomic<std::uint32_t> idle_waiters_{0};
-        /// 全局分片启用位: 入队前置位, 只增不减; 首次启用后仅被读取.
+        /// 全局分片就绪位. 环构造完成后以 release 置位, 此后持续有效.
         alignas(64) std::atomic<std::uint32_t> global_used_{0};
-        /// 闲置 worker 状态: 高 32 位 = 自旋中的数目, 低 32 位 = 睡眠中
-        /// (或正在入睡)的数目. 二者同处一个字, 使 notify_wake 一次载入即可
+        /// 闲置 worker 数与 discard 等待标志同处一个字, 使 notify_wake 一次载入即可
         /// 判定"是否需要进内核"; 与 worker 侧的"登记 -> 栅栏 -> 复查"构成
         /// 不丢唤醒协议, 详见 notify_wake 与 worker_main 的注释
         alignas(64) std::atomic<std::uint64_t> idle_state_{0};
@@ -1587,6 +1639,7 @@ namespace huxint::nexus {
         /// 全局环体积随容量线性增长, 堆分配以保持池对象本身可安全栈上构造;
         /// 热路径仅多一次指针解引用
         std::unique_ptr<global_array_t> globals_;
+        std::array<detail::spinlock, LEVELS * GLOBAL_LANES> global_init_locks_{};
         /// !TRACE 时零尺寸(monostate + [[no_unique_address]]), 三个
         /// move_only_function 槽位不占池对象空间
         [[no_unique_address]] std::conditional_t<TRACE, trace_hooks, std::monostate> hooks_;

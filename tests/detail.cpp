@@ -244,11 +244,17 @@ TEST_SUITE("huxint::nexus.detail") {
         struct node {
             node* next = nullptr;
         };
-        std::array<node, 5> nodes;
+        std::array<node, 8> nodes;
         global_queue<node, 2> queue;
-        for (auto& value : nodes) {
-            queue.push(&value);
-        }
+        queue.push(&nodes[0]);
+        queue.push(&nodes[1]);
+        queue.push(&nodes[2]); // 环满, 链上已有单项提交
+        nodes[3].next = &nodes[4];
+        queue.push_list(&nodes[3], &nodes[4], 2);
+        nodes[5].next = &nodes[6];
+        queue.push_list(&nodes[5], &nodes[6], 2);
+        queue.push(&nodes[7]);
+        CHECK(queue.size_approx() == nodes.size());
         std::array<node*, 4> batch;
         std::vector<node*> received;
 
@@ -256,7 +262,11 @@ TEST_SUITE("huxint::nexus.detail") {
             received.insert(received.end(), batch.begin(), batch.begin() + count);
         }
 
-        CHECK(received == std::vector{&nodes[0], &nodes[1], &nodes[2], &nodes[3], &nodes[4]});
+        REQUIRE(received.size() == nodes.size());
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            CHECK(received[i] == &nodes[i]);
+        }
+        CHECK(queue.size_approx() == 0);
     }
 
     TEST_CASE("sbo_function_inplace_and_heap") {

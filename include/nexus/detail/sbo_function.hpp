@@ -145,7 +145,8 @@ namespace huxint::nexus::detail {
 
     private:
         const vtable* vt_ = nullptr;
-        alignas(void*) std::byte storage_[SboBytes > sizeof(void*) ? SboBytes : sizeof(void*)]{};
+        // vt_ 为空时存储无活动对象, emplace_with 在发布 vt_ 前构造实际闭包.
+        alignas(void*) std::byte storage_[SboBytes > sizeof(void*) ? SboBytes : sizeof(void*)];
     };
 
 } // namespace huxint::nexus::detail

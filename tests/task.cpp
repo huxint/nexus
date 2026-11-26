@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <memory>
 #include <new>
@@ -113,6 +114,21 @@ TEST_SUITE("huxint::nexus.task") {
         REQUIRE(l.has_value() != r.has_value());
         CHECK((l ? *l : *r) == 42);
         CHECK(is_invalid_task(l ? r.error() : l.error()));
+    }
+
+    TEST_CASE("continuation_construction_can_release_the_source_handle") {
+        pool p({.threads = 1});
+        auto parent = p.submit([] { return 21; });
+        p.wait();
+        struct reset_on_copy {
+            task<int>& source;
+            explicit reset_on_copy(task<int>& t) : source(t) {}
+            reset_on_copy(const reset_on_copy& f) : source(f.source) { source = {}; }
+            int operator()(int x) const noexcept { return x * 2; }
+        } fn(parent);
+        auto child = parent.map(fn);
+        CHECK_FALSE(parent.valid());
+        CHECK(child.get().value_or(-1) == 42);
     }
 
     TEST_CASE("map_to_void_on_valued_task") {
@@ -346,6 +362,68 @@ TEST_SUITE("huxint::nexus.task") {
             return std::accumulate(v.begin(), v.end(), 0);
         });
         CHECK(total.get().value_or(-1) == 100);
+    }
+
+    TEST_CASE("when_all_waits_for_pending_suffix_after_a_ready_prefix") {
+        pool p({.threads = 1});
+        for (bool fail : {false, true}) {
+            auto first = p.submit([=] {
+                if (fail) {
+                    throw std::runtime_error("prefix");
+                }
+                return std::make_unique<int>(1);
+            });
+            auto last = p.submit([] { return std::make_unique<int>(3); });
+            p.wait();
+            tu::gate occupied;
+            occupied.block_all(p, 1);
+            std::vector<task<std::unique_ptr<int>>> inputs;
+            inputs.push_back(std::move(first));
+            inputs.push_back(p.submit([] { return std::make_unique<int>(2); }));
+            inputs.push_back(std::move(last));
+            auto joined = when_all(std::move(inputs));
+            CHECK_FALSE(joined.ready());
+            occupied.release();
+            auto r = joined.get();
+            if (fail) {
+                REQUIRE(!r);
+                CHECK_THROWS_AS(std::rethrow_exception(r.error()), std::runtime_error);
+            } else {
+                REQUIRE(r);
+                REQUIRE(r->size() == 3);
+                CHECK(*(*r)[0] == 1);
+                CHECK(*(*r)[1] == 2);
+                CHECK(*(*r)[2] == 3);
+            }
+        }
+    }
+
+    TEST_CASE("task_completion_races_waiters_and_continuation_registration") {
+        tu::deadlock_watchdog wd(10s, "task completion with waiters and continuation");
+        pool p({.threads = 1});
+        for (int round = 0; round < 24; ++round) {
+            tu::gate occupied;
+            occupied.block_all(p, 1);
+            auto parent = p.submit([] { return 21; });
+            std::barrier start{5};
+            std::vector<std::jthread> waiters;
+            for (int i = 0; i < 3; ++i) {
+                waiters.emplace_back([&] {
+                    start.arrive_and_wait();
+                    parent.wait();
+                    CHECK(parent.ready());
+                });
+            }
+            task<int> child;
+            std::jthread attach([&] {
+                start.arrive_and_wait();
+                child = parent.map([](int x) { return 2 * x; });
+            });
+            start.arrive_and_wait();
+            occupied.release();
+            attach.join();
+            CHECK(child.get().value_or(-1) == 42);
+        }
     }
 
     TEST_CASE("when_all_range_void_tasks") {

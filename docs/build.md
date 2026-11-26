@@ -62,6 +62,7 @@ huxint::nexus::basic_pool<huxint::nexus::priority> p({.threads = 4});
 | `./build/nexus_bench` | 与 Taskflow、BS::thread_pool、moodycamel 对比池进行完整对照 |
 | `./build/nexus_parallel_bench` | 扫描输入规模、线程数与负载分布，输出 wall/CPU 时间及单独采集的任务数 |
 | `./build/nexus_allocation_bench` | 统计普通 `operator new` 的调用次数和累计请求字节数，不是峰值内存 |
+| `./build/nexus_core_bench` | 测量建池至首个结果和销毁、整数索引遍历、批量提交与结果汇合的耗时中位数 |
 
 前两个程序支持 `--quick` 缩短扫描。粒度基准还支持 `--tuned`，单独测量显式 `grain=256`。
 安装 oneTBB 后，配置阶段会自动将其加入第三方对照。

@@ -1,11 +1,13 @@
 // 统计普通全局 operator new 的调用与请求字节数; 不计 malloc、对齐分配或峰值内存.
 // 与计时基准分开运行, 避免计数原子操作影响耗时对照.
 #include <nexus/nexus.hpp>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
 #include <ranges>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -59,6 +61,15 @@ int main() {
     visit(); // 预热节点缓存; 初始化与池构造不计入测量.
     std::puts("operation,allocations,requested_bytes");
     measure("parallel_for_262144", visit);
+    auto indexed = [&] {
+        require(parallel_for(p, std::views::iota(0uz, data.size()),
+                             [&](std::size_t i) { data[i] = i; }));
+        p.wait();
+    };
+    indexed();
+    std::ranges::fill(data, data.size());
+    measure("parallel_for_iota_262144", indexed);
+    require(std::ranges::equal(data, std::views::iota(0uz, data.size())));
 
     {
         // 独立预热并固定单个 worker, 减少节点缓存分布对扩容对照的影响.
@@ -73,6 +84,13 @@ int main() {
         };
         batch();
         measure("submit_each_10000", batch);
+        auto ready = batch_pool.submit_each(std::views::iota(0, 10000), [](int i) { return i; });
+        require(ready);
+        batch_pool.wait();
+        measure("when_all_ready_10000", [&] {
+            auto values = when_all(std::move(*ready)).get();
+            require(values && std::ranges::equal(*values, std::views::iota(0, 10000)));
+        });
     }
 
     auto t = p.submit([] { return 0; });

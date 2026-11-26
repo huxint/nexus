@@ -21,6 +21,14 @@ namespace huxint::nexus {
 
     namespace detail {
 
+        /// 机器字以内的整数 iota 可按下标计算, 整个区间的长度可用 size_t 表示.
+        template <typename R>
+        inline constexpr bool indexed_iota_v = false;
+
+        template <std::integral I, std::integral Bound>
+        inline constexpr bool indexed_iota_v<std::ranges::iota_view<I, Bound>> =
+            sizeof(I) <= sizeof(std::size_t) && sizeof(Bound) <= sizeof(std::size_t);
+
         /// 多趟区间的左值引用可借用; 单趟输入可能反复引用同一个缓存,
         /// 必须在推进迭代器前保存值快照. prvalue/proxy 同样保存 range_value_t.
         template <typename V>
@@ -261,8 +269,11 @@ namespace huxint::nexus {
         public:
             explicit for_join(std::size_t count) noexcept : remaining_(count) {}
 
-            /// 用于未知长度的分块视图; 只在整批发布前调用.
-            void add() noexcept { remaining_.fetch_add(1, std::memory_order_relaxed); }
+            /// 分块节点都由提交线程准备, 此时尚无 worker 能递减计数.
+            void add() noexcept {
+                remaining_.store(remaining_.load(std::memory_order_relaxed) + 1,
+                                 std::memory_order_relaxed);
+            }
 
             template <typename Pool, typename R, typename Make>
             std::expected<void, std::exception_ptr> run(Pool& p, R&& range, Make&& make) {
@@ -410,7 +421,7 @@ namespace huxint::nexus {
     /**
      * @brief 并行遍历: 对每个元素调用 f, 阻塞至全部完成; 单元素失败不跳过其余元素.
      *
-     * 默认由少量任务动态领取块, 回调仍接收单个元素. 连续区间直接借用;
+     * 默认由少量任务动态领取块, 回调仍接收单个元素. 连续区间直接借用, 整数 iota 按需生成.
      * 其他区间在提交线程准备元素指针/值快照, 保持用户迭代器串行访问与
      * 准备期失败的整批回滚. 单趟输入的左值引用也必须快照.
      *
@@ -426,6 +437,12 @@ namespace huxint::nexus {
                 auto* data = std::ranges::data(range);
                 return detail::bulk_for(p, static_cast<std::size_t>(std::ranges::size(range)),
                     [&](std::size_t i) { std::invoke(fn, data[i]); });
+            } else if constexpr (detail::indexed_iota_v<std::remove_cvref_t<R>> &&
+                                 std::ranges::sized_range<R>) {
+                const auto first = std::ranges::begin(range);
+                using difference_t = std::ranges::range_difference_t<R>;
+                return detail::bulk_for(p, static_cast<std::size_t>(std::ranges::size(range)),
+                    [&](std::size_t i) { std::invoke(fn, first[static_cast<difference_t>(i)]); });
             } else {
                 std::vector<detail::carried_element<R>> elements;
                 if constexpr (std::ranges::sized_range<R>) {
