@@ -43,12 +43,11 @@ huxint::nexus::basic_pool<huxint::nexus::priority> p({.threads = 4});
 ```
 
 普通用途使用 `pool` 即可。运行期选项为 `threads`（`0` 表示硬件并发数）、
-`spin_budget`（默认 64 µs）和 `hooks`（仅在启用 `trace` 标签时生效）。直接构造可能抛出异常；需要返回值式零抛构造时使用 `pool::try_create()`，返回 `std::expected<std::unique_ptr<pool>, submit_error>`（泛型池同理返回对应 `basic_pool` 的 `unique_ptr`）。
+`spin_budget`（默认 64 µs）和 `hooks`（仅在启用 `trace` 标签时生效）。直接构造可能抛出异常；需要返回值式零抛构造时使用 `pool::try_create()`，返回 `std::expected<std::unique_ptr<pool>, std::error_code>`（分配失败映射为 `std::errc::not_enough_memory`，线程创建失败保留原始 `std::system_error::code()`；泛型池同理返回对应 `basic_pool` 的 `unique_ptr`）。
 
 | `basic_pool` 标签 | 能力 |
 | :--- | :--- |
 | `priority` | high / normal / low 三层优先级，按尽力而为的方式调度 |
-| `cancellable` | 接收 `stop_token` 首参的 `execute` 返回 `std::expected<std::stop_source, submit_error>` |
 | `trace` | 启用 `hooks` 中的 `on_enqueue` / `on_begin` / `on_end` 钩子 |
 | `worker_cap<N>` | 工作线程句柄容器使用静态容量 `N` |
 | `queue_cap<G, L>` | 每个优先级层的全局环总容量 `G`（最多均分至 8 个分片，如默认 `65536 = 8 × 8192`）与单线程本地队列容量 `L`（默认 `256`），均须为不小于 2 的 2 的幂 |

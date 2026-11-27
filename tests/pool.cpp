@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -125,7 +126,7 @@ TEST_SUITE("huxint::nexus.pool") {
 
         static_assert([]<typename P, typename Fn>() consteval {
             return !requires(P& q, Fn& f) { q.execute(f); };
-        }.template operator()<basic_pool<cancellable>, token_rvalue_throwing_fn>());
+        }.template operator()<pool, token_rvalue_throwing_fn>());
 
         pool p({.threads = 1});
         rvalue_throwing_fn fn;
@@ -254,7 +255,9 @@ TEST_SUITE("huxint::nexus.pool") {
     }
 
     TEST_CASE("try_create_nothrow_entry") {
+        static_assert(noexcept(pool::try_create()));
         auto p = pool::try_create({.threads = 2});
+        static_assert(std::same_as<decltype(p), std::expected<std::unique_ptr<pool>, std::error_code>>);
         REQUIRE(p.has_value());
         CHECK((*p)->submit([] { return 5; }).get().value_or(-1) == 5);
     }
@@ -814,7 +817,7 @@ TEST_SUITE("huxint::nexus.pool") {
         tu::deadlock_watchdog wd(10s, "cancellable_execute_returns_stop_source");
         std::atomic<bool> started{false};
         std::atomic<bool> observed_stop{false};
-        basic_pool<cancellable> p({.threads = 2});
+        pool p({.threads = 2});
         auto src = p.execute([&started, &observed_stop](std::stop_token tok) noexcept {
             started.store(true, std::memory_order_release);
             while (!tok.stop_requested()) {
@@ -836,7 +839,7 @@ TEST_SUITE("huxint::nexus.pool") {
         std::atomic<bool> high_started{false};
         std::atomic<bool> high_stopped{false};
         std::atomic<bool> low_ran{false};
-        basic_pool<priority, cancellable> p({.threads = 1});
+        basic_pool<priority> p({.threads = 1});
         tu::gate g;
         g.block_all(p, 1);
 
@@ -873,7 +876,7 @@ TEST_SUITE("huxint::nexus.pool") {
     // 泛型 callable 对普通与可取消两条 execute 重载的消歧: 无 token 可调用者归普通重载
     TEST_CASE("execute_overload_disambiguation_on_generic_callable") {
         std::atomic<bool> ran{false};
-        basic_pool<cancellable> p({.threads = 1});
+        pool p({.threads = 1});
 
         // [](auto&&...) 无 token 也可调用 -> 普通重载, 返回 void 通道
         auto plain = p.execute([](auto&&...) noexcept {});
@@ -889,9 +892,6 @@ TEST_SUITE("huxint::nexus.pool") {
         static_assert([]<typename P>() consteval {
             return !requires(P& q) { q.submit(42); } && !requires(P& q) { q.execute(42); };
         }.template operator()<pool>());
-        static_assert([]<typename P>() consteval {
-            return !requires(P& q) { q.submit(42); } && !requires(P& q) { q.execute(42); };
-        }.template operator()<basic_pool<cancellable>>());
     }
 
     TEST_CASE("uncancelled_token_task_completes_normally") {
@@ -1124,7 +1124,7 @@ TEST_SUITE("huxint::nexus.pool") {
 
         std::atomic<bool> started{false};
         std::atomic<bool> observed_stop{false};
-        basic_pool<priority, cancellable, trace, worker_cap<4>> p(
+        basic_pool<priority, trace, worker_cap<4>> p(
             {.threads = 2, .hooks = std::move(hooks)});
         CHECK(p.thread_count() == 2uz);
 

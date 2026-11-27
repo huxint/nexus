@@ -14,6 +14,7 @@
 #include <optional>
 #include <ranges>
 #include <stop_token>
+#include <system_error>
 #include <tuple>
 #include <typeinfo>
 #include <utility>
@@ -31,9 +32,20 @@ int main() {
         return 1;
     }
 
-    // fire-and-forget(noexcept 强制)
+    // fire-and-forget(noexcept 强制)与协作取消重载
     int hits = 0;
     if (huxint::nexus::submit_status e = p.execute([&hits]() noexcept { ++hits; }); !e) {
+        return 1;
+    }
+    auto src = p.execute([](std::stop_token) noexcept {});
+    if (!src) {
+        return 1;
+    }
+    auto created = huxint::nexus::pool::try_create({.threads = 1});
+    static_assert(
+        std::same_as<decltype(created),
+                     std::expected<std::unique_ptr<huxint::nexus::pool>, std::error_code>>);
+    if (!created) {
         return 1;
     }
 

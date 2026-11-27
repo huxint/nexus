@@ -26,6 +26,7 @@
 #include <new>
 #include <ranges>
 #include <stop_token>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -152,7 +153,7 @@ namespace huxint::nexus {
      * 取消: 每个任务状态都带取消标志, 未开跑即取消的任务体被跳过并标记
      * operation_cancelled; 真正的 stop_source 仅在 callable 轮询 token 时实体化
      *
-     * @tparam Flags 特性标签(值, 无序): priority / cancellable / trace / worker_cap<N> /
+     * @tparam Flags 特性标签(值, 无序): priority / trace / worker_cap<N> /
      *               queue_cap<Global, Local>, 如 basic_pool<priority, trace>
      */
     template <auto... Flags>
@@ -166,10 +167,6 @@ namespace huxint::nexus {
         static constexpr bool PRIORITY =
             detail::has_flag_v<detail::priority_flag, decltype(Flags)...>;
         static constexpr bool TRACE = detail::has_flag_v<detail::trace_flag, decltype(Flags)...>;
-        /// cancellable 标签约束"返回取消源的 execute 重载"的可见性;
-        /// submit 的 token 感知不受此限制(状态自带取消标志)
-        static constexpr bool CANCELLABLE_TAG =
-            detail::has_flag_v<detail::cancellable_flag, decltype(Flags)...>;
         static constexpr int LEVELS = PRIORITY ? 3 : 1;
         static constexpr std::size_t WORKER_CAP = detail::worker_capacity_v<decltype(Flags)...>;
         /// 本地 deque / 全局环每层容量, 由 queue_cap<Global, Local> 标签配置
@@ -296,6 +293,8 @@ namespace huxint::nexus {
             ~idle_waiter() { pool.idle_waiters_.fetch_sub(1, std::memory_order_release); }
         };
 
+        static constexpr std::chrono::microseconds DEFAULT_SPIN_BUDGET{64};
+
     public:
         struct options {
             std::size_t threads = 0; ///< 0 -> hardware_concurrency()
@@ -305,7 +304,7 @@ namespace huxint::nexus {
             /// 次数计, 跨主频可移植; 到期仍无任务才真正睡眠. 0 = 不自旋直接
             /// 睡. 另一面: 任务到达间隔稳定小于该值时 N 个 worker 会全程占核,
             /// 稀疏流量的服务型池宜调小
-            std::chrono::microseconds spin_budget{64};
+            std::chrono::microseconds spin_budget = DEFAULT_SPIN_BUDGET;
             trace_hooks hooks{}; ///< 仅 trace 标签下生效
         };
 
@@ -353,15 +352,18 @@ namespace huxint::nexus {
         /**
          * @brief 零 throw 构造入口: 构造期资源获取失败经 expected 报告
          *
-         * @return 池不可移动, 故以 unique_ptr 交付
+         * @return 池不可移动, 故以 unique_ptr 交付; 分配失败返回
+         *         std::errc::not_enough_memory, 线程创建失败保留原 std::system_error::code()
          */
         [[nodiscard]]
-        static std::expected<std::unique_ptr<basic_pool>, submit_error>
-        try_create(options opts = {}) {
+        static std::expected<std::unique_ptr<basic_pool>, std::error_code>
+        try_create(options opts = {}) noexcept {
             try {
                 return std::unique_ptr<basic_pool>(new basic_pool(std::move(opts)));
-            } catch (...) { // bad_alloc(上下文/线程句柄)或 system_error(线程创建)
-                return std::unexpected(submit_error::out_of_memory);
+            } catch (const std::system_error& e) {
+                return std::unexpected(e.code());
+            } catch (const std::bad_alloc&) {
+                return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
             }
         }
 
@@ -452,7 +454,7 @@ namespace huxint::nexus {
                 auto built = build_submit_node(self, task_priority::normal, st, f,
                                                elem_t(std::forward<decltype(e)>(e)));
                 if (built.first) {
-                    out.back() = task<R>{std::move(st)};
+                    out.back() = detail::task_access::make(std::move(st));
                 }
                 return built;
             });
@@ -489,11 +491,11 @@ namespace huxint::nexus {
                 [&] { return execute_impl(prio, std::forward<F>(f), std::forward<Args>(args)...); });
         }
 
-        /// 可取消的即发即忘执行, 返回取消源 @requires cancellable 标签
+        /// 可取消的即发即忘执行, 返回取消源
         /// 互斥约束: 无 token 也可调用的 callable 一律归普通重载 - 泛型
         /// callable(如 [](auto&&...) noexcept)对两条路皆可行, takes_token_v 排斥之
         template <typename F, typename... Args>
-            requires(!std::same_as<std::remove_cvref_t<F>, task_priority>) && CANCELLABLE_TAG &&
+            requires(!std::same_as<std::remove_cvref_t<F>, task_priority>) &&
                     detail::capturable<F, Args...> && detail::takes_token_v<F, Args...> &&
                     std::is_nothrow_invocable_v<std::decay_t<F>&&, std::stop_token,
                                                 std::decay_t<Args>&&...>
@@ -505,9 +507,9 @@ namespace huxint::nexus {
             });
         }
 
-        /// 可取消 + 优先级 @requires priority 与 cancellable 标签
+        /// 可取消 + 优先级 @requires priority 标签
         template <typename F, typename... Args>
-            requires(PRIORITY && CANCELLABLE_TAG) && detail::capturable<F, Args...> &&
+            requires(PRIORITY) && detail::capturable<F, Args...> &&
                     detail::takes_token_v<F, Args...> &&
                     std::is_nothrow_invocable_v<std::decay_t<F>&&, std::stop_token,
                                                 std::decay_t<Args>&&...>
@@ -1004,7 +1006,7 @@ namespace huxint::nexus {
             if (auto ok = emit(self, node, prio, tracer); !ok) {
                 return failed_submit(std::move(st), ok.error());
             }
-            return task<R>{std::move(st)};
+            return detail::task_access::make(std::move(st));
         }
 
         /// 提交失败折入结果通道. 状态从未交给其他线程, 就地终结即可;
@@ -1018,7 +1020,7 @@ namespace huxint::nexus {
             }
             st->set_exception(detail::submit_error_ptr(e));
             st->finish();
-            return task<R>{std::move(st)};
+            return detail::task_access::make(std::move(st));
         }
 
         template <typename F, typename... Args>

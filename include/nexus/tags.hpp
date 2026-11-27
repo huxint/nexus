@@ -17,7 +17,6 @@ namespace huxint::nexus {
 
     namespace detail {
         struct priority_flag {};
-        struct cancellable_flag {};
         struct trace_flag {};
 
         /// 容量合法性在标签类型上约束: 非法值(含 0)在写出标签处即编译失败,
@@ -42,8 +41,6 @@ namespace huxint::nexus {
 
     /// 特性标签: priority - 启用分层优先级队列
     inline constexpr detail::priority_flag priority{};
-    /// 特性标签: cancellable - 启用返回 std::expected<std::stop_source, submit_error> 的 execute 重载
-    inline constexpr detail::cancellable_flag cancellable{};
     /// 特性标签: trace - 启用调试钩子
     inline constexpr detail::trace_flag trace{};
 
@@ -83,9 +80,8 @@ namespace huxint::nexus {
 
         /// 可作池模板实参的特性标签: 非标签值(如 basic_pool<3>)在实例化处即被拒
         template <typename T>
-        concept pool_flag = std::same_as<T, priority_flag> || std::same_as<T, cancellable_flag> ||
-                            std::same_as<T, trace_flag> || worker_cap_of<T> != 0 ||
-                            global_cap_of<T> != 0;
+        concept pool_flag = std::same_as<T, priority_flag> || std::same_as<T, trace_flag> ||
+                            worker_cap_of<T> != 0 || global_cap_of<T> != 0;
 
         /// 同类值标签的出现次数(池侧 static_assert 限定至多一份)
         template <typename... Flags>

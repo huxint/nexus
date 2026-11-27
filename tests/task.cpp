@@ -808,6 +808,8 @@ TEST_SUITE("huxint::nexus.task") {
 
     // 默认构造的无效句柄在 get() 上返回可重抛的 invalid_task, wait() 与 request_stop() 为空操作
     TEST_CASE("invalid_task_get_wait_and_request_stop_are_safe") {
+        static_assert(
+            !std::constructible_from<task<int>, std::shared_ptr<detail::shared_state<int>>>);
         task<int> t;
         CHECK(!t.valid());
         auto r = t.get();

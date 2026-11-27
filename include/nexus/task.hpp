@@ -61,15 +61,13 @@ namespace huxint::nexus {
                 std::make_exception_ptr(submit_error::out_of_memory);
             return e == submit_error::stopped ? stopped : oom;
         }
-    } // namespace detail
 
-    /// 错误通道中 invalid_task 的错误指针
-    [[nodiscard]]
-    inline std::exception_ptr invalid_task_error() noexcept {
-        return detail::shared_error<invalid_task>();
-    }
+        /// 错误通道中 invalid_task 的共享错误指针
+        [[nodiscard]]
+        inline const std::exception_ptr& invalid_task_error() noexcept {
+            return shared_error<invalid_task>();
+        }
 
-    namespace detail {
         /// 错误通道的类型判别与还原: exception_ptr 的动态类型只能经重抛
         /// 辨识. 零 throw 契约允许库内 catch - 异常不外泄
         template <typename E>
@@ -547,8 +545,14 @@ namespace huxint::nexus {
             }
         }
 
-        /// task 内部状态的库内访问口: 组合子经此接线, st_ 对库外保持私有
+        /// task 内部状态的库内访问口: 池与组合子经此构造或拆解, 内部构造与 st_ 对库外保持私有
         struct task_access {
+            template <typename T>
+            [[nodiscard]]
+            static task<T> make(std::shared_ptr<shared_state<T>> s) noexcept {
+                return task<T>{std::move(s)};
+            }
+
             template <typename T>
             [[nodiscard]]
             static std::shared_ptr<shared_state<T>> release(task<T>&& t) noexcept {
@@ -877,14 +881,11 @@ namespace huxint::nexus {
 
         task() = default;
 
-        /// 内部构造(池与组合子使用)
-        explicit task(std::shared_ptr<state_t> s) noexcept : st_(std::move(s)) {}
-
         /// 阻塞直至完成并取走结果
         [[nodiscard]]
         std::expected<T, std::exception_ptr> get() noexcept {
             if (!st_) {
-                return std::unexpected(invalid_task_error());
+                return std::unexpected(detail::invalid_task_error());
             }
             return st_->take_result();
         }
@@ -963,20 +964,22 @@ namespace huxint::nexus {
                 if (parent->is_done()) {
                     Node node{{}, std::move(child), std::forward<A>(a)...};
                     node.run(*parent);
-                    return task<U>{std::move(node.dst)};
+                    return detail::task_access::make(std::move(node.dst));
                 }
                 if (!detail::attach_pending<Node>(*parent, child, std::forward<A>(a)...)) {
                     child->set_exception(detail::shared_error<std::bad_alloc>());
                     child->finish();
-                    return task<U>{std::move(child)};
+                    return detail::task_access::make(std::move(child));
                 }
-                return task<U>{std::move(child)};
+                return detail::task_access::make(std::move(child));
             } catch (...) {
                 // make_state 的 bad_alloc, 或 f 拷贝/移动进节点时的用户异常:
                 // 原样进入结果通道, 不误标为 OOM
                 return detail::failed_task<U>(std::current_exception());
             }
         }
+
+        explicit task(std::shared_ptr<state_t> s) noexcept : st_(std::move(s)) {}
 
         friend struct detail::task_access;
 
@@ -995,7 +998,7 @@ namespace huxint::nexus {
                 s.finish();
                 return s;
             }();
-            return task<T>{std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &st)};
+            return task_access::make(std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &st));
         }
 
         /// 提交失败的零堆分配错误任务(供池在无现成状态可复用时直接返回)
@@ -1009,7 +1012,8 @@ namespace huxint::nexus {
                     s.finish();
                     return s;
                 }();
-                return task<T>{std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &stopped)};
+                return task_access::make(
+                    std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &stopped));
             }
             static shared_state<T>& oom = []() noexcept -> shared_state<T>& {
                 static shared_state<T> s;
@@ -1017,7 +1021,8 @@ namespace huxint::nexus {
                 s.finish();
                 return s;
             }();
-            return task<T>{std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &oom)};
+            return task_access::make(
+                std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &oom));
         }
 
         template <typename T>
@@ -1027,7 +1032,7 @@ namespace huxint::nexus {
                 auto st = make_state<T>();
                 st->set_exception(std::move(e));
                 st->finish();
-                return task<T>{std::move(st)};
+                return task_access::make(std::move(st));
             } catch (...) {
                 return static_error_task<T, std::bad_alloc>();
             }
@@ -1058,7 +1063,7 @@ namespace huxint::nexus {
                 auto attach_one = [&]<std::size_t I>(task<Ts...[I]>& t) {
                     auto st = detail::task_access::release(std::move(t));
                     if (!st) [[unlikely]] {
-                        return miss(invalid_task_error()); // 无效入参: 具名标记沉淀, 不解引用
+                        return miss(detail::invalid_task_error()); // 无效入参: 具名标记沉淀, 不解引用
                     }
                     using node = detail::deposit_cont<I, detail::shared_state<Ts...[I]>, core_t>;
                     if (!detail::attach_or_run<node>(*st, core)) {
@@ -1070,7 +1075,7 @@ namespace huxint::nexus {
                     (attach_one.template operator()<I>(ts...[I]), ...);
                 }(std::index_sequence_for<Ts...>{});
             }
-            return task<std::tuple<Ts...>>{std::move(dst)};
+            return detail::task_access::make(std::move(dst));
         } catch (...) { // make_state / 汇合核心的 bad_alloc
             return detail::failed_task<std::tuple<Ts...>>(std::current_exception());
         }
@@ -1096,7 +1101,7 @@ namespace huxint::nexus {
             if (n == 0) {
                 dst->emplace_value();
                 dst->finish();
-                return task<result_t>{std::move(dst)};
+                return detail::task_access::make(std::move(dst));
             }
             using prefix_t = std::conditional_t<std::is_void_v<T>, detail::no_slots, std::vector<T>>;
             prefix_t values{};
@@ -1119,7 +1124,7 @@ namespace huxint::nexus {
                 auto st = detail::task_access::release(std::move(t));
                 if (!core) {
                     if (!st) [[unlikely]] {
-                        record_local_error(invalid_task_error());
+                        record_local_error(detail::invalid_task_error());
                         ++prefix;
                         continue;
                     }
@@ -1141,7 +1146,7 @@ namespace huxint::nexus {
                 const std::size_t index = suffix++;
                 using node = detail::range_deposit_cont<detail::shared_state<T>, core_t>;
                 if (!st) [[unlikely]] {
-                    core->record_error(invalid_task_error());
+                    core->record_error(detail::invalid_task_error());
                 } else if (st->is_done()) {
                     core->deposit(*st, index);
                 } else if (detail::attach_pending<node>(*st, core, index)) {
@@ -1160,12 +1165,12 @@ namespace huxint::nexus {
                     dst->emplace_value(std::move(values));
                 }
                 dst->finish();
-                return task<result_t>{std::move(dst)};
+                return detail::task_access::make(std::move(dst));
             }
             if (inline_count != 0) {
                 core->settle(inline_count);
             }
-            return task<result_t>{std::move(dst)};
+            return detail::task_access::make(std::move(dst));
         } catch (...) { // make_state / values.reserve / 汇合核心的 bad_alloc, 或区间迭代异常
             return detail::failed_task<result_t>(std::current_exception());
         }

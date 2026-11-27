@@ -17,7 +17,6 @@ export namespace huxint::nexus {
     using huxint::nexus::shutdown_policy;
 
     using huxint::nexus::invalid_task;
-    using huxint::nexus::invalid_task_error;
     using huxint::nexus::is_cancelled;
     using huxint::nexus::is_invalid_task;
     using huxint::nexus::operation_cancelled;
@@ -34,7 +33,6 @@ export namespace huxint::nexus {
     using huxint::nexus::parallel_map_chunked;
     using huxint::nexus::parallel_view;
 
-    using huxint::nexus::cancellable;
     using huxint::nexus::priority;
     using huxint::nexus::queue_cap;
     using huxint::nexus::task_priority;

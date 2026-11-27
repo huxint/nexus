@@ -571,20 +571,15 @@ int main(int argc, char** argv) {
         const std::size_t count = 500'000 / scale;
 
         using prio_pool = huxint::nexus::basic_pool<huxint::nexus::priority>;
-        using cancel_pool = huxint::nexus::basic_pool<huxint::nexus::cancellable>;
         using trace_pool = huxint::nexus::basic_pool<huxint::nexus::trace>;
         using capped_pool = huxint::nexus::basic_pool<huxint::nexus::worker_cap<8>>;
-        using all_pool =
-            huxint::nexus::basic_pool<huxint::nexus::priority,
-                                   huxint::nexus::cancellable, huxint::nexus::trace,
-                                   huxint::nexus::worker_cap<8>>;
+        using all_pool = huxint::nexus::basic_pool<huxint::nexus::priority, huxint::nexus::trace,
+                                                   huxint::nexus::worker_cap<8>>;
 
         // 各组合的测量闭包; 交错采样让它们在相近的系统状态下被测量
         const std::vector<std::pair<std::string_view, std::function<double(std::size_t)>>> combos =
             {{"no flags", [&](std::size_t c) { return fire_rate_mops<pool>(threads, c); }},
              {"+ priority", [&](std::size_t c) { return fire_rate_mops<prio_pool>(threads, c); }},
-             {"+ cancellable",
-              [&](std::size_t c) { return fire_rate_mops<cancel_pool>(threads, c); }},
              {"+ trace no hooks",
               [&](std::size_t c) { return fire_rate_mops<trace_pool>(threads, c); }},
              {"+ trace on_end empty hook",

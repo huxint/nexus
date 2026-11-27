@@ -11,7 +11,7 @@
 | 接口 | 行为 |
 | :--- | :--- |
 | `submit(f, args...)` | 返回 `task<R>`，通过 `get()` 等待并取值；启用 `priority` 标签时支持 `submit(task_priority, f, args...)` |
-| `execute(f, args...)` | 即发即忘，返回 `submit_status`；回调须 `noexcept`；启用 `priority` 标签时支持 `execute(task_priority, f, args...)` |
+| `execute(f, args...)` | 即发即忘，回调须 `noexcept`；普通重载返回 `submit_status`，仅接收 `std::stop_token` 首参的重载返回 `[[nodiscard]] std::expected<std::stop_source, submit_error>`；启用 `priority` 标签时均支持 `task_priority` 首参重载 |
 | `submit_each(range, f)` | 批量提交单趟或多趟区间，元素按值拷贝入各闭包，返回 `std::expected<std::vector<task<R>>, submit_error>` |
 | `fork_join(f, g)` | `f` 入队、`g` 内联执行，返回 `submit_status`；`f` 须 `noexcept`，提交失败时不执行 `g`；由外部 `p.wait()` 汇合 |
 | `parallel_map(p, range, f)` | 惰性视图 `parallel_view`，首次迭代或 `run()` 时整批提交，按输入顺序产出 `std::expected<R, std::exception_ptr>` |
@@ -58,7 +58,7 @@ auto sum = when_all(
 - **池等待与状态**：`p.wait()` 阻塞等待全池任务完成；`p.wait_for(d)` / `p.wait_until(tp)` 带超时等待并返回 `bool`；`p.running()` 查询池是否尚未开始关闭；`p.thread_count()` 返回工作线程数。
 - **句柄等待与状态**：`task::wait()` 只等待当前任务而不取值；`task::ready()` 非阻塞查询是否已完成；`task::valid()` 检查句柄是否持有任务状态。
 - **关闭策略**：`shutdown(shutdown_policy::drain)` 排空退出（析构默认采用此策略）；`shutdown(shutdown_policy::discard)` 尽力丢弃排队任务并以取消语义终结其结果通道，同时等待运行中的任务结束。
-- **协作取消**：需要响应运行期取消时，`std::stop_token` 必须作为回调的**首个参数**（`[](std::stop_token st, Args...)`）。`task::request_stop()` 可取消尚未开跑的排队任务，或阻止尚未执行的组合子回调（`map` / `and_then` / `inspect`）运行，但不会沿组合子链向上游传播取消。
+- **协作取消**：需要响应运行期取消时，`std::stop_token` 必须作为回调的**首个参数**（`[](std::stop_token st, Args...)`）。任意 `basic_pool` 均原生支持：`submit()` 返回的 `task::request_stop()` 可取消尚未开跑的排队任务或阻止尚未执行的组合子回调（`map` / `and_then` / `inspect`）运行（不沿组合子链向上游传播）；`execute()` 对只接受 `std::stop_token` 首参的 `noexcept` 回调返回 `std::expected<std::stop_source, submit_error>`。
 - **优先级重载**：在 `basic_pool<priority>` 下，`submit(task_priority, ...)` 与 `execute(task_priority, ...)` 支持 `task_priority::{high, normal, low}`（见 [线程池配置](build.md#线程池配置)）。
 - **错误判别**：错误通道中的 `std::exception_ptr` 可用 `submit_error_of()`（提交期 `stopped` / `out_of_memory`）、`is_cancelled()`（`operation_cancelled`）与 `is_invalid_task()`（默认构造句柄或结果已被重复领取的 `invalid_task`）识别。
 
