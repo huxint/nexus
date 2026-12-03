@@ -25,7 +25,7 @@ namespace huxint::nexus {
         out_of_memory, ///< 内部分配失败
     };
 
-    /// 即发即忘提交(execute / fork_join)的结果: 接口即 std::expected<void, submit_error>,
+    /// 即发即忘提交(execute)的结果: 接口即 std::expected<void, submit_error>,
     /// 只是不强制检查 - 标准库把 expected 整个类型标成 [[nodiscard]], 而即发即忘
     /// 的调用方通常不关心提交是否被拒
     struct submit_status : std::expected<void, submit_error> {
@@ -56,7 +56,8 @@ namespace huxint::nexus {
         /// submit_error 的共享错误指针: 提交失败折入结果通道时同样免去逐个分配
         [[nodiscard]]
         inline const std::exception_ptr& submit_error_ptr(submit_error e) noexcept {
-            static const std::exception_ptr stopped = std::make_exception_ptr(submit_error::stopped);
+            static const std::exception_ptr stopped =
+                std::make_exception_ptr(submit_error::stopped);
             static const std::exception_ptr oom =
                 std::make_exception_ptr(submit_error::out_of_memory);
             return e == submit_error::stopped ? stopped : oom;
@@ -68,13 +69,18 @@ namespace huxint::nexus {
             return shared_error<invalid_task>();
         }
 
-        /// 错误通道的类型判别与还原: exception_ptr 的动态类型只能经重抛
-        /// 辨识. 零 throw 契约允许库内 catch - 异常不外泄
+        /// 错误通道的类型判别与还原: 先以指针相等直判库内单例错误(免异常展开),
+        /// 未命中再退回重抛以兼容用户手动抛出的同类错误
         template <typename E>
         [[nodiscard]]
         std::optional<E> error_as(const std::exception_ptr& e) noexcept {
             if (!e) {
                 return std::nullopt;
+            }
+            if constexpr (std::is_empty_v<E>) {
+                if (e == shared_error<E>()) {
+                    return E{};
+                }
             }
             try {
                 std::rethrow_exception(e);
@@ -102,6 +108,15 @@ namespace huxint::nexus {
     /// @return 若该错误由 submit_error 承载则返回之, 否则 nullopt
     [[nodiscard]]
     inline std::optional<submit_error> submit_error_of(const std::exception_ptr& e) noexcept {
+        if (!e) {
+            return std::nullopt;
+        }
+        if (e == detail::submit_error_ptr(submit_error::stopped)) {
+            return submit_error::stopped;
+        }
+        if (e == detail::submit_error_ptr(submit_error::out_of_memory)) {
+            return submit_error::out_of_memory;
+        }
         return detail::error_as<submit_error>(e);
     }
 
@@ -114,11 +129,11 @@ namespace huxint::nexus {
         /// 不用虚函数是为了让节点保持平凡布局, 并省去 vptr 与虚析构的间接开销
         struct cont_node {
             cont_node* next = nullptr;
-            /// 运行并销毁节点. 一切失败进入子状态错误通道.
+            /// 运行并收尾节点(堆节点自销毁, 内嵌/批量节点仅执行回调).
             void (*consume)(cont_node* self, void* parent_state) noexcept = nullptr;
         };
 
-        /// 组合子续延节点基座: 构造时把 Derived::run 绑定到类型擦除入口
+        /// 堆分配的组合子续延节点基座: 构造时把 Derived::run 绑定到类型擦除入口并在执行后 delete
         template <typename ParentState, typename Derived>
         struct cont_impl : cont_node {
             cont_impl() noexcept {
@@ -156,13 +171,115 @@ namespace huxint::nexus {
             return attach_pending<Node>(st, std::forward<Args>(args)...);
         }
 
-        /// 逐个运行并销毁已封链取出的续延列表
+        /// 逐个运行并收尾已封链取出的续延列表
         inline void run_cont_list(void* state, cont_node* list) noexcept {
             while (list) {
                 cont_node* n = std::exchange(list, list->next);
                 n->consume(n, state);
             }
         }
+
+        class shared_state_base;
+
+        /// 侵入式引用计数指针(8B, 替代 16B std::shared_ptr + 独立控制块)
+        template <typename State>
+        class state_ptr {
+        public:
+            constexpr state_ptr() noexcept = default;
+            constexpr state_ptr(std::nullptr_t) noexcept {}
+
+            /// 接管调用方已持有的 1 份引用计数(不递增)
+            [[nodiscard]]
+            static state_ptr adopt(State* p) noexcept {
+                state_ptr out;
+                out.ptr_ = p;
+                return out;
+            }
+
+            /// 借用裸指针并递增引用计数
+            [[nodiscard]]
+            static state_ptr retain(State* p) noexcept {
+                if (p) {
+                    p->add_ref();
+                }
+                return adopt(p);
+            }
+
+            state_ptr(const state_ptr& other) noexcept : ptr_(other.ptr_) {
+                if (ptr_) {
+                    ptr_->add_ref();
+                }
+            }
+
+            state_ptr(state_ptr&& other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+
+            template <typename Derived>
+                requires std::convertible_to<Derived*, State*>
+            state_ptr(const state_ptr<Derived>& other) noexcept : ptr_(other.get()) {
+                if (ptr_) {
+                    ptr_->add_ref();
+                }
+            }
+
+            template <typename Derived>
+                requires std::convertible_to<Derived*, State*>
+            state_ptr(state_ptr<Derived>&& other) noexcept : ptr_(other.release()) {}
+
+            ~state_ptr() { reset(); }
+
+            state_ptr& operator=(const state_ptr& other) noexcept {
+                if (this != &other) {
+                    if (other.ptr_) {
+                        other.ptr_->add_ref();
+                    }
+                    reset();
+                    ptr_ = other.ptr_;
+                }
+                return *this;
+            }
+
+            state_ptr& operator=(state_ptr&& other) noexcept {
+                if (this != &other) {
+                    reset();
+                    ptr_ = std::exchange(other.ptr_, nullptr);
+                }
+                return *this;
+            }
+
+            void reset() noexcept {
+                if (State* p = std::exchange(ptr_, nullptr)) {
+                    p->release_ref();
+                }
+            }
+
+            [[nodiscard]]
+            State* release() noexcept {
+                return std::exchange(ptr_, nullptr);
+            }
+
+            [[nodiscard]]
+            State* get() const noexcept {
+                return ptr_;
+            }
+
+            [[nodiscard]]
+            State* operator->() const noexcept {
+                return ptr_;
+            }
+
+            [[nodiscard]]
+            State& operator*() const noexcept {
+                return *ptr_;
+            }
+
+            [[nodiscard]]
+            explicit operator bool() const noexcept {
+                return ptr_ != nullptr;
+            }
+
+        private:
+            State* ptr_ = nullptr;
+        };
 
         /// 续延链深度守卫: finish -> consume -> run -> finish_or_defer 是递归,
         /// 栈深与 map/inspect 链长线性相关, 长链爆栈. 完成位的发布始终立即执行,
@@ -178,7 +295,7 @@ namespace huxint::nexus {
 
         /// 待重放的续延批次: 父状态保活引用 + 已窃取的续延链头
         struct pending_finish {
-            std::shared_ptr<void> state;
+            state_ptr<shared_state_base> state;
             cont_node* list;
         };
 
@@ -237,6 +354,18 @@ namespace huxint::nexus {
                 live_ = true;
             }
 
+            void destroy() noexcept {
+                if (live_) {
+                    std::destroy_at(ptr());
+                    live_ = false;
+                }
+            }
+
+            [[nodiscard]]
+            T& get() noexcept {
+                return *ptr();
+            }
+
             /// 按值取走并销毁源: 只移动不销毁, 移动后残壳持有的资源乃至只可
             /// 拷贝类型的整个对象都会滞留. 移动构造抛出时存活位不变, 交由析构收尾
             [[nodiscard]]
@@ -261,27 +390,40 @@ namespace huxint::nexus {
         class value_slot<void> {
         public:
             void emplace() noexcept {}
+            void destroy() noexcept {}
         };
 
         /**
-         * @brief 任务共享状态: 单次堆分配. 完成等待走 futex(atomic::wait),
-         *        热路径无互斥, 无条件变量; 取消标志是状态内的一个 atomic<bool>,
-         *        使可取消与非可取消任务共用同一套类型
+         * @brief 任务共享状态非模板基座: 侵入式引用计数 + 单字状态位 + futex 等待
+         *        + Treiber 续延栈 + 延迟实体化 stop_source
          *
-         * 真正的 std::stop_source 仅在 callable 接受 stop_token 时实体化 -
-         * libstdc++ 的 stop_source 默认构造即一次堆分配, 而不轮询 token 的
-         * 任务只可能被 task::request_stop() 在开跑前取消, 一个原子标志足矣
-         *
-         * finish 先发布完成, 再内联续延 - 续延内部对父任务的等待不会死锁
+         * 相比 std::shared_ptr<shared_state<T>> 省去独立控制块与 16B 胖指针,
+         * 同步状态(完成/等待/续延/取消/消费)收拢进单个 32 位原子字,
+         * 静态错误态以高位不朽标记实现零原子 RMW 复制与销毁
          */
-        template <typename T>
-        class shared_state {
+        class shared_state_base {
         public:
-            using value_type = T;
+            static constexpr std::uint32_t immortal_ref = std::uint32_t{1} << 31;
 
-            shared_state() = default;
-            shared_state(const shared_state&) = delete ("task states are shared, never copied");
-            shared_state& operator=(const shared_state&) = delete ("task states are never copied");
+            explicit shared_state_base(std::uint32_t initial_refs = 1) noexcept
+                : refs_(initial_refs) {}
+            virtual ~shared_state_base() = default;
+
+            shared_state_base(const shared_state_base&) = delete;
+            shared_state_base& operator=(const shared_state_base&) = delete;
+
+            void add_ref() noexcept {
+                if ((refs_.load(std::memory_order_relaxed) & immortal_ref) == 0) {
+                    refs_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+
+            void release_ref() noexcept {
+                if ((refs_.load(std::memory_order_relaxed) & immortal_ref) == 0 &&
+                    refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    delete this;
+                }
+            }
 
             /// 实体化真正的取消源. 只由提交路径在状态尚未交给任何其他线程时
             /// 调用(callable 接受 stop_token 时), 此后 source_ 只读
@@ -293,22 +435,22 @@ namespace huxint::nexus {
             }
 
             void request_stop() noexcept {
-                stop_.store(true, std::memory_order_release);
+                state_.fetch_or(stopped, std::memory_order_release);
                 source_.request_stop(); // 无状态源(未 enable_stop)上是无操作
             }
 
             [[nodiscard]]
             bool stop_requested() const noexcept {
-                return stop_.load(std::memory_order_acquire);
+                return (state_.load(std::memory_order_acquire) & stopped) != 0;
             }
 
             /// 立即发布完成位并唤醒等待者; 若已有续延登记则封口并取走整条续延链
             [[nodiscard]]
             cont_node* publish_complete() noexcept {
-                const auto observers = completion_.exchange(complete, std::memory_order_release);
+                const auto observers = state_.fetch_or(complete, std::memory_order_acq_rel);
                 NEXUS_CONTRACT_ASSERT((observers & complete) == 0);
                 if (observers & has_waiters) {
-                    completion_.notify_all();
+                    state_.notify_all();
                 }
                 if (!(observers & has_continuations)) {
                     return nullptr;
@@ -336,7 +478,7 @@ namespace huxint::nexus {
             bool attach(cont_node* c) noexcept {
                 // 先登记再入链. 若完成方已离场, acquire 接收结果并交回调用者执行.
                 // 若登记在先, 完成方必封链, 下面的 CAS 与封口决定由谁执行续延.
-                if (completion_.fetch_or(has_continuations, std::memory_order_acquire) & complete) {
+                if (state_.fetch_or(has_continuations, std::memory_order_acquire) & complete) {
                     return false;
                 }
                 cont_node* head = conts_.load(std::memory_order_acquire);
@@ -356,25 +498,11 @@ namespace huxint::nexus {
             /// 该通道, 无须另设标志
             void set_cancelled() noexcept { exc_ = shared_error<operation_cancelled>(); }
 
-            template <typename... A>
-            void emplace_value(A&&... a) noexcept(std::is_nothrow_constructible_v<T, A...>) {
-                value_.emplace(std::forward<A>(a)...);
-            }
-
             /// 结果的一次性闸门: 首个领取者(get 或某个续延)得 true, 其余 false.
-            /// void 任务无值可搬, 单凭值槽存活位分不出"再次领取", 故闸门独立
-            /// 于值槽; 两份句柄并发领取也由此收敛成一次原子交换
+            /// void 任务无值可搬, 单凭值槽存活位分不出"再次领取", 故闸门独立于值槽
             [[nodiscard]]
             bool claim() noexcept {
-                return !consumed_.exchange(true, std::memory_order_relaxed);
-            }
-
-            /// 搬走值. @pre claim() 已返回 true. 成员模板延迟实例化, T=void 不成形
-            template <typename U = T>
-                requires(!std::is_void_v<U>)
-            [[nodiscard]]
-            U take_value() noexcept(std::is_nothrow_move_constructible_v<U>) {
-                return value_.take();
+                return (state_.fetch_or(consumed, std::memory_order_relaxed) & consumed) == 0;
             }
 
             [[nodiscard]]
@@ -384,19 +512,64 @@ namespace huxint::nexus {
 
             [[nodiscard]]
             bool is_done() const noexcept {
-                return (completion_.load(std::memory_order_acquire) & complete) != 0;
+                return (state_.load(std::memory_order_acquire) & complete) != 0;
             }
 
             void wait_done() const noexcept {
                 if (is_done()) [[likely]] {
                     return;
                 }
-                auto observed = completion_.fetch_or(has_waiters, std::memory_order_acquire) |
+                auto observed = state_.fetch_or(has_waiters, std::memory_order_acquire) |
                                 has_waiters;
                 while (!(observed & complete)) {
-                    completion_.wait(observed, std::memory_order_relaxed);
-                    observed = completion_.load(std::memory_order_acquire);
+                    state_.wait(observed, std::memory_order_relaxed);
+                    observed = state_.load(std::memory_order_acquire);
                 }
+            }
+
+        protected:
+            enum : std::uint32_t {
+                complete = 1,
+                has_waiters = 2,
+                has_continuations = 4,
+                stopped = 8,
+                consumed = 16,
+            };
+
+            [[nodiscard]]
+            cont_node* closed() const noexcept {
+                return reinterpret_cast<cont_node*>(const_cast<shared_state_base*>(this));
+            }
+
+            std::atomic<std::uint32_t> refs_;
+            mutable std::atomic<std::uint32_t> state_{0};
+            std::atomic<cont_node*> conts_{nullptr};
+            std::stop_source source_{std::nostopstate};
+            std::exception_ptr exc_ = nullptr;
+        };
+
+        /**
+         * @brief 任务共享状态: 单次堆分配(submit 场景与任务节点/闭包进一步融合为单次分配)
+         */
+        template <typename T>
+        class shared_state : public shared_state_base {
+        public:
+            using value_type = T;
+
+            explicit shared_state(std::uint32_t initial_refs = 1) noexcept
+                : shared_state_base(initial_refs) {}
+
+            template <typename... A>
+            void emplace_value(A&&... a) noexcept(std::is_nothrow_constructible_v<T, A...>) {
+                value_.emplace(std::forward<A>(a)...);
+            }
+
+            /// 搬走值. @pre claim() 已返回 true. 成员模板延迟实例化, T=void 不成形
+            template <typename U = T>
+                requires(!std::is_void_v<U>)
+            [[nodiscard]]
+            U take_value() noexcept(std::is_nothrow_move_constructible_v<U>) {
+                return value_.take();
             }
 
             /// 取走结果. 错误可重复观测; 成功值恰好一次, 再次领取以 invalid_task 标记
@@ -421,27 +594,13 @@ namespace huxint::nexus {
             }
 
         private:
-            /// 续延链的封口哨兵: conts_ 取此值即"已完成, 不再接受 attach".
-            /// 用状态自身的地址, 与任何真实续延节点地址必然不同
-            [[nodiscard]]
-            cont_node* closed() const noexcept {
-                return reinterpret_cast<cont_node*>(const_cast<shared_state*>(this));
-            }
-
-            std::atomic<cont_node*> conts_{nullptr};
-            enum : std::uint32_t { complete = 1, has_waiters = 2, has_continuations = 4 };
-            mutable std::atomic<std::uint32_t> completion_{0};
-            std::atomic<bool> stop_{false};
-            std::atomic<bool> consumed_{false};
-            std::stop_source source_{std::nostopstate};
-            std::exception_ptr exc_ = nullptr;
             [[no_unique_address]] value_slot<T> value_;
         };
 
         /// 续延末尾的完成入口: 完成位总是立即发布; 无下游续延时直接返回,
         /// 有下游续延且深度超限时将续延链推入待重放队列(分配失败退回内联)
         template <typename T>
-        void finish_or_defer(const std::shared_ptr<shared_state<T>>& st) noexcept {
+        void finish_or_defer(const state_ptr<shared_state<T>>& st) noexcept {
             cont_node* list = st->publish_complete();
             if (!list) {
                 return;
@@ -464,9 +623,8 @@ namespace huxint::nexus {
 
         template <typename T>
         [[nodiscard]]
-        std::shared_ptr<shared_state<T>> make_state() {
-            // 元数据由成员初始化器就位, 值槽留给任务构造结果时写入.
-            return std::make_shared_for_overwrite<shared_state<T>>();
+        state_ptr<shared_state<T>> make_state() {
+            return state_ptr<shared_state<T>>::adopt(new shared_state<T>());
         }
 
         /// 续延的共同骨架: 父任务失败(异常或取消)原样转交 on_error; 成功则
@@ -549,20 +707,20 @@ namespace huxint::nexus {
         struct task_access {
             template <typename T>
             [[nodiscard]]
-            static task<T> make(std::shared_ptr<shared_state<T>> s) noexcept {
+            static task<T> make(state_ptr<shared_state<T>> s) noexcept {
                 return task<T>{std::move(s)};
             }
 
             template <typename T>
             [[nodiscard]]
-            static std::shared_ptr<shared_state<T>> release(task<T>&& t) noexcept {
+            static state_ptr<shared_state<T>> release(task<T>&& t) noexcept {
                 return std::move(t.st_);
             }
         };
 
         template <typename ParentState, typename F, typename U>
         struct map_cont final : cont_impl<ParentState, map_cont<ParentState, F, U>> {
-            std::shared_ptr<shared_state<U>> dst;
+            state_ptr<shared_state<U>> dst;
             F fn;
 
             void run(ParentState& parent) noexcept {
@@ -586,7 +744,7 @@ namespace huxint::nexus {
 
         template <typename ParentState, typename F>
         struct inspect_cont final : cont_impl<ParentState, inspect_cont<ParentState, F>> {
-            std::shared_ptr<ParentState> dst;
+            state_ptr<ParentState> dst;
             F fn;
 
             void run(ParentState& parent) noexcept {
@@ -613,12 +771,12 @@ namespace huxint::nexus {
             using U = typename InnerTask::value_type;
             using inner_state_t = shared_state<U>;
 
-            std::shared_ptr<shared_state<U>> dst;
+            state_ptr<shared_state<U>> dst;
             F fn;
 
             /// 内层任务完成 -> 结果原样转入本状态
             struct forward final : cont_impl<inner_state_t, forward> {
-                std::shared_ptr<shared_state<U>> dst;
+                state_ptr<shared_state<U>> dst;
 
                 void run(inner_state_t& src) noexcept {
                     deliver(
@@ -635,7 +793,7 @@ namespace huxint::nexus {
                     finish_or_defer(dst);
                 };
                 bool cancelled = false;
-                std::shared_ptr<inner_state_t> inner;
+                state_ptr<inner_state_t> inner;
                 if (!deliver(
                         parent,
                         [&](auto&&... v) {
@@ -687,36 +845,64 @@ namespace huxint::nexus {
             }
         };
 
+        /// 变参版汇合核心: 全部续延节点直接内嵌于 core 中, 整批汇合仅 1 次堆分配,
+        /// 无每任务续延 new/delete 与 shared_ptr 控制块争用. 归零线程负责释放本对象
         template <typename... Ts>
             requires((!std::is_void_v<Ts>) && ...)
         class when_all_core {
+            template <std::size_t I>
+            struct slot_cont : cont_node {
+                when_all_core* core = nullptr;
+
+                void bind(when_all_core* c) noexcept {
+                    core = c;
+                    consume = [](cont_node* self, void* p) noexcept {
+                        auto* node = static_cast<slot_cont*>(self);
+                        auto* owner = node->core;
+                        owner->template deposit<I>(*static_cast<shared_state<Ts...[I]>*>(p));
+                        owner->settle(1);
+                    };
+                }
+            };
+
         public:
-            explicit when_all_core(std::shared_ptr<shared_state<std::tuple<Ts...>>> d) noexcept
-                : dst_(std::move(d)), latch_(sizeof...(Ts)) {}
+            explicit when_all_core(state_ptr<shared_state<std::tuple<Ts...>>> d) noexcept
+                : dst_(std::move(d)), latch_(sizeof...(Ts) + 1) {}
 
             void record_error(std::exception_ptr e) noexcept { latch_.record_error(std::move(e)); }
 
-            template <std::size_t I, typename V>
-            void put(V&& v) noexcept(std::is_nothrow_constructible_v<Ts...[I], V&&>) {
-                std::get<I>(slots_).emplace(std::forward<V>(v));
+            template <std::size_t I>
+            void deposit(shared_state<Ts...[I]>& parent) noexcept {
+                deliver(
+                    parent,
+                    [&](auto&& v) { std::get<I>(slots_).emplace(std::forward<decltype(v)>(v)); },
+                    [&](std::exception_ptr e) { record_error(std::move(e)); });
             }
 
-            void settle_one() noexcept {
-                if (!latch_.settle(1)) {
+            template <std::size_t I>
+            bool attach(shared_state<Ts...[I]>& parent) noexcept {
+                auto& node = std::get<I>(conts_);
+                node.bind(this);
+                return parent.attach(&node);
+            }
+
+            void settle(std::size_t count) noexcept {
+                if (!latch_.settle(count)) {
                     return;
                 }
+                auto dst = std::move(dst_);
                 if (latch_.errored.load(std::memory_order_relaxed)) {
                     // 部分槽未填充: 绝不可组装 tuple, 直接以首错失败
-                    dst_->set_exception(std::move(latch_.first_err));
+                    dst->set_exception(std::move(latch_.first_err));
                 } else {
                     try {
-                        dst_->emplace_value(assemble());
+                        dst->emplace_value(assemble());
                     } catch (...) {
-                        dst_->set_exception(std::current_exception());
+                        dst->set_exception(std::current_exception());
                     }
                 }
-                // remaining 归零仅一次, 本分支负责完成 dst_.
-                finish_or_defer(dst_);
+                delete this;
+                finish_or_defer(dst);
             }
 
         private:
@@ -724,25 +910,17 @@ namespace huxint::nexus {
             [[nodiscard]]
             std::tuple<Ts...> assemble() noexcept(
                 (std::is_nothrow_move_constructible_v<Ts> && ...)) {
-                auto& [...slot] = slots_;
+                auto& [... slot] = slots_;
                 return std::tuple<Ts...>(slot.take()...);
             }
 
-            std::shared_ptr<shared_state<std::tuple<Ts...>>> dst_;
+            template <std::size_t... I>
+            static auto make_cont_tuple(std::index_sequence<I...>) -> std::tuple<slot_cont<I>...>;
+
+            state_ptr<shared_state<std::tuple<Ts...>>> dst_;
             join_latch latch_;
             std::tuple<value_slot<Ts>...> slots_;
-        };
-
-        template <std::size_t I, typename ParentState, typename Core>
-        struct deposit_cont final : cont_impl<ParentState, deposit_cont<I, ParentState, Core>> {
-            std::shared_ptr<Core> core;
-
-            void run(ParentState& parent) noexcept {
-                deliver(
-                    parent, [&](auto&& v) { core->template put<I>(std::forward<decltype(v)>(v)); },
-                    [&](std::exception_ptr e) { core->record_error(std::move(e)); });
-                core->settle_one();
-            }
+            decltype(make_cont_tuple(std::index_sequence_for<Ts...>{})) conts_{};
         };
 
         /// 区间汇合的结果类型: 值任务汇成 vector, void 任务汇成 void
@@ -751,7 +929,8 @@ namespace huxint::nexus {
 
         struct no_slots {};
 
-        /// 区间版汇合核心: 仅在遇到首个未完成任务时惰性构造, 承接前序已就绪结果与尾部槽位
+        /// 区间版汇合核心: 仅在遇到首个未完成任务时惰性构造, 续延节点一次性连续分配,
+        /// 消除逐任务 new/delete 与 shared_ptr 引用计数缓存行乒乓. 归零线程负责释放本对象
         template <typename T>
         class when_all_range_core {
             using result_t = when_all_range_t<T>;
@@ -760,11 +939,29 @@ namespace huxint::nexus {
                 std::conditional_t<std::is_void_v<T>, no_slots, std::unique_ptr<value_slot<T>[]>>;
             using count_t = std::conditional_t<std::is_void_v<T>, no_slots, std::size_t>;
 
+            struct range_cont : cont_node {
+                when_all_range_core* core = nullptr;
+                std::size_t index = 0;
+
+                void bind(when_all_range_core* c, std::size_t idx) noexcept {
+                    core = c;
+                    index = idx;
+                    consume = [](cont_node* self, void* p) noexcept {
+                        auto* node = static_cast<range_cont*>(self);
+                        auto* owner = node->core;
+                        const std::size_t i = node->index;
+                        owner->deposit(*static_cast<shared_state<T>*>(p), i);
+                        owner->settle(1);
+                    };
+                }
+            };
+
         public:
-            when_all_range_core(std::shared_ptr<shared_state<result_t>> d, std::size_t tail_count,
+            when_all_range_core(state_ptr<shared_state<result_t>> d, std::size_t tail_count,
                                 prefix_t values, std::exception_ptr first_err)
-                : dst_(std::move(d)), latch_(tail_count, std::move(first_err)),
-                  values_(std::move(values)) {
+                : dst_(std::move(d)), latch_(tail_count + 1, std::move(first_err)),
+                  values_(std::move(values)),
+                  conts_(std::make_unique<range_cont[]>(tail_count)) {
                 if constexpr (!std::is_void_v<T>) {
                     slots_ = std::make_unique<value_slot<T>[]>(tail_count);
                     size_ = tail_count;
@@ -784,47 +981,44 @@ namespace huxint::nexus {
                     [&](std::exception_ptr e) { record_error(std::move(e)); });
             }
 
+            [[nodiscard]]
+            bool attach(shared_state<T>& parent, std::size_t i) noexcept {
+                conts_[i].bind(this, i);
+                return parent.attach(&conts_[i]);
+            }
+
             void settle(std::size_t count) noexcept {
                 if (!latch_.settle(count)) {
                     return;
                 }
+                auto dst = std::move(dst_);
                 if (latch_.errored.load(std::memory_order_relaxed)) {
-                    dst_->set_exception(std::move(latch_.first_err));
+                    dst->set_exception(std::move(latch_.first_err));
                 } else {
                     try {
                         if constexpr (std::is_void_v<T>) {
-                            dst_->emplace_value();
+                            dst->emplace_value();
                         } else {
                             for (std::size_t i = 0; i < size_; ++i) {
                                 values_.push_back(slots_[i].take());
                             }
-                            dst_->emplace_value(std::move(values_));
+                            dst->emplace_value(std::move(values_));
                         }
                     } catch (...) {
-                        dst_->set_exception(std::current_exception());
+                        dst->set_exception(std::current_exception());
                     }
                 }
-                finish_or_defer(dst_);
+                delete this;
+                finish_or_defer(dst);
             }
 
         private:
-            std::shared_ptr<shared_state<result_t>> dst_;
+            state_ptr<shared_state<result_t>> dst_;
             join_latch latch_;
             [[no_unique_address]] prefix_t values_;
             [[no_unique_address]] slots_t slots_;
             [[no_unique_address]] count_t size_{};
-        };
-
-        template <typename ParentState, typename Core>
-        struct range_deposit_cont final
-            : cont_impl<ParentState, range_deposit_cont<ParentState, Core>> {
-            std::shared_ptr<Core> core;
-            std::size_t index;
-
-            void run(ParentState& parent) noexcept {
-                core->deposit(parent, index);
-                core->settle(1);
-            }
+            std::unique_ptr<range_cont[]> conts_;
         };
 
         template <typename T>
@@ -865,7 +1059,7 @@ namespace huxint::nexus {
     } // namespace detail
 
     /**
-     * @brief 任务句柄. 零 throw 契约下的结果载体: get() 返回 expected,
+     * @brief 任务句柄(单指针尺寸). 零 throw 契约下的结果载体: get() 返回 expected,
      *        任务体异常经 exception_ptr 透传, 取消以 operation_cancelled 标记
      *
      * 单子表面: map(变换)/ and_then(绑定)/ inspect(旁观)均在完成任务
@@ -908,7 +1102,7 @@ namespace huxint::nexus {
 
         [[nodiscard]]
         bool valid() const noexcept {
-            return st_ != nullptr;
+            return static_cast<bool>(st_);
         }
 
         /// 是否已完成(不阻塞); 无效句柄为 false
@@ -979,26 +1173,26 @@ namespace huxint::nexus {
             }
         }
 
-        explicit task(std::shared_ptr<state_t> s) noexcept : st_(std::move(s)) {}
+        explicit task(detail::state_ptr<state_t> s) noexcept : st_(std::move(s)) {}
 
         friend struct detail::task_access;
 
-        std::shared_ptr<state_t> st_;
+        detail::state_ptr<state_t> st_;
     };
 
     namespace detail {
 
-        /// 零堆分配的静态已完成错误任务: 空控制块的别名 shared_ptr 指向函数内静态状态
+        /// 零堆分配的静态已完成错误任务: 以不朽引用计数标记免除原子增减与销毁
         template <typename T, typename E>
         [[nodiscard]]
         task<T> static_error_task() noexcept {
             static shared_state<T>& st = []() noexcept -> shared_state<T>& {
-                static shared_state<T> s;
+                static shared_state<T> s{shared_state_base::immortal_ref};
                 s.set_exception(shared_error<E>());
                 s.finish();
                 return s;
             }();
-            return task_access::make(std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &st));
+            return task_access::make(state_ptr<shared_state<T>>::adopt(&st));
         }
 
         /// 提交失败的零堆分配错误任务(供池在无现成状态可复用时直接返回)
@@ -1007,22 +1201,20 @@ namespace huxint::nexus {
         task<T> failed_submit_task(submit_error e) noexcept {
             if (e == submit_error::stopped) {
                 static shared_state<T>& stopped = []() noexcept -> shared_state<T>& {
-                    static shared_state<T> s;
+                    static shared_state<T> s{shared_state_base::immortal_ref};
                     s.set_exception(submit_error_ptr(submit_error::stopped));
                     s.finish();
                     return s;
                 }();
-                return task_access::make(
-                    std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &stopped));
+                return task_access::make(state_ptr<shared_state<T>>::adopt(&stopped));
             }
             static shared_state<T>& oom = []() noexcept -> shared_state<T>& {
-                static shared_state<T> s;
+                static shared_state<T> s{shared_state_base::immortal_ref};
                 s.set_exception(submit_error_ptr(submit_error::out_of_memory));
                 s.finish();
                 return s;
             }();
-            return task_access::make(
-                std::shared_ptr<shared_state<T>>(std::shared_ptr<void>{}, &oom));
+            return task_access::make(state_ptr<shared_state<T>>::adopt(&oom));
         }
 
         template <typename T>
@@ -1055,25 +1247,24 @@ namespace huxint::nexus {
                 dst->finish();
             } else {
                 using core_t = detail::when_all_core<Ts...>;
-                auto core = std::make_shared<core_t>(dst);
-                auto miss = [&](std::exception_ptr e) {
-                    core->record_error(std::move(e));
-                    core->settle_one();
-                };
-                auto attach_one = [&]<std::size_t I>(task<Ts...[I]>& t) {
+                auto* core = new core_t(dst);
+                std::size_t inline_count = 0;
+                auto attach_one = [&]<std::size_t I>(task<Ts...[I]>& t) noexcept {
                     auto st = detail::task_access::release(std::move(t));
                     if (!st) [[unlikely]] {
-                        return miss(detail::invalid_task_error()); // 无效入参: 具名标记沉淀, 不解引用
+                        core->record_error(detail::invalid_task_error());
+                        ++inline_count;
+                        return;
                     }
-                    using node = detail::deposit_cont<I, detail::shared_state<Ts...[I]>, core_t>;
-                    if (!detail::attach_or_run<node>(*st, core)) {
-                        // 续延节点分配失败: 记入首错并正常递减计数, 免额外分配地收敛整批汇合
-                        return miss(detail::shared_error<std::bad_alloc>());
+                    if (st->is_done() || !core->template attach<I>(*st)) {
+                        core->template deposit<I>(*st);
+                        ++inline_count;
                     }
                 };
-                [&]<std::size_t... I>(std::index_sequence<I...>) {
+                [&]<std::size_t... I>(std::index_sequence<I...>) noexcept {
                     (attach_one.template operator()<I>(ts...[I]), ...);
                 }(std::index_sequence_for<Ts...>{});
+                core->settle(inline_count + 1);
             }
             return detail::task_access::make(std::move(dst));
         } catch (...) { // make_state / 汇合核心的 bad_alloc
@@ -1095,15 +1286,22 @@ namespace huxint::nexus {
         -> task<detail::when_all_range_t<typename std::ranges::range_value_t<R>::value_type>> {
         using T = typename std::ranges::range_value_t<R>::value_type;
         using result_t = detail::when_all_range_t<T>;
+        using core_t = detail::when_all_range_core<T>;
+        detail::state_ptr<detail::shared_state<result_t>> dst;
+        core_t* core = nullptr;
+        std::size_t tail_count = 0;
+        std::size_t suffix = 0;
+        std::size_t inline_count = 0;
         try {
-            auto dst = detail::make_state<result_t>();
+            dst = detail::make_state<result_t>();
             const auto n = static_cast<std::size_t>(std::ranges::size(tasks));
             if (n == 0) {
                 dst->emplace_value();
                 dst->finish();
                 return detail::task_access::make(std::move(dst));
             }
-            using prefix_t = std::conditional_t<std::is_void_v<T>, detail::no_slots, std::vector<T>>;
+            using prefix_t =
+                std::conditional_t<std::is_void_v<T>, detail::no_slots, std::vector<T>>;
             prefix_t values{};
             if constexpr (!std::is_void_v<T>) {
                 values.reserve(n);
@@ -1115,11 +1313,7 @@ namespace huxint::nexus {
                 }
             };
 
-            using core_t = detail::when_all_range_core<T>;
-            std::shared_ptr<core_t> core;
             std::size_t prefix = 0;
-            std::size_t suffix = 0;
-            std::size_t inline_count = 0;
             for (auto&& t : tasks) {
                 auto st = detail::task_access::release(std::move(t));
                 if (!core) {
@@ -1140,21 +1334,17 @@ namespace huxint::nexus {
                         ++prefix;
                         continue;
                     }
-                    core = std::make_shared<core_t>(dst, n - prefix, std::move(values),
-                                                    std::move(first_err));
+                    tail_count = n - prefix;
+                    core = new core_t(dst, tail_count, std::move(values), std::move(first_err));
                 }
                 const std::size_t index = suffix++;
-                using node = detail::range_deposit_cont<detail::shared_state<T>, core_t>;
                 if (!st) [[unlikely]] {
                     core->record_error(detail::invalid_task_error());
-                } else if (st->is_done()) {
+                    ++inline_count;
+                } else if (st->is_done() || !core->attach(*st, index)) {
                     core->deposit(*st, index);
-                } else if (detail::attach_pending<node>(*st, core, index)) {
-                    continue;
-                } else {
-                    core->record_error(detail::shared_error<std::bad_alloc>());
+                    ++inline_count;
                 }
-                ++inline_count;
             }
             if (!core) {
                 if (first_err) {
@@ -1167,11 +1357,15 @@ namespace huxint::nexus {
                 dst->finish();
                 return detail::task_access::make(std::move(dst));
             }
-            if (inline_count != 0) {
-                core->settle(inline_count);
-            }
+            // 同时释放循环自身持有的 +1 引用以及未到尾部的冗余项(若实际迭代少于 size)
+            core->settle(inline_count + (tail_count - suffix) + 1);
             return detail::task_access::make(std::move(dst));
-        } catch (...) { // make_state / values.reserve / 汇合核心的 bad_alloc, 或区间迭代异常
+        } catch (...) {
+            if (core) {
+                core->record_error(std::current_exception());
+                core->settle(inline_count + (tail_count - suffix) + 1);
+                return detail::task_access::make(std::move(dst));
+            }
             return detail::failed_task<result_t>(std::current_exception());
         }
     }

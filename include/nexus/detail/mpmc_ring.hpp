@@ -10,15 +10,41 @@ namespace huxint::nexus::detail {
 
     /// Vyukov 有界 MPMC 环形队列. 槽类型为指针
     /// 快路径纯无锁; 满/空语义由调用方处理(try_push 返回 false, try_pop 返回 nullptr)
+    ///
+    /// 槽位保持紧凑 16B, 并通过缓存行转置索引把连续逻辑槽映射到不同 64B 缓存行,
+    /// 在避免相邻生产者/消费者伪共享的同时把环内存占用压缩为按行填充方案的 1/4
     template <typename T, std::size_t Capacity>
         requires(Capacity >= 2 && std::has_single_bit(Capacity) && std::is_pointer_v<T>)
     class mpmc_ring {
         static constexpr std::size_t mask = Capacity - 1;
 
+        struct cell {
+            std::atomic<std::size_t> seq;
+            T value{};
+        };
+
+        static constexpr std::size_t slots_per_line = 64 / sizeof(cell);
+
+        [[nodiscard]]
+        static constexpr std::size_t slot_index(std::size_t pos) noexcept {
+            const std::size_t masked = pos & mask;
+            if constexpr (slots_per_line >= 2 && std::has_single_bit(slots_per_line) &&
+                          Capacity >= slots_per_line * 2) {
+                constexpr std::size_t num_lines = Capacity / slots_per_line;
+                constexpr unsigned line_shift = std::countr_zero(slots_per_line);
+                constexpr unsigned line_bits = std::countr_zero(num_lines);
+                const std::size_t line = masked & (num_lines - 1);
+                const std::size_t off = masked >> line_bits;
+                return (line << line_shift) | off;
+            } else {
+                return masked;
+            }
+        }
+
     public:
         mpmc_ring() noexcept {
             for (std::size_t i = 0; i < Capacity; ++i) {
-                cells_[i].seq.store(i, std::memory_order_relaxed);
+                cells_[slot_index(i)].seq.store(i, std::memory_order_relaxed);
             }
         }
 
@@ -26,7 +52,7 @@ namespace huxint::nexus::detail {
         bool try_push(T value) noexcept {
             std::size_t pos = tail_.load(std::memory_order_relaxed);
             for (;;) {
-                cell& c = cells_[pos & mask];
+                cell& c = cells_[slot_index(pos)];
                 const std::size_t seq = c.seq.load(std::memory_order_acquire);
                 const auto dif = static_cast<std::ptrdiff_t>(seq - pos);
                 if (dif == 0) {
@@ -51,7 +77,7 @@ namespace huxint::nexus::detail {
         T try_pop() noexcept {
             std::size_t pos = head_.load(std::memory_order_relaxed);
             for (;;) {
-                cell& c = cells_[pos & mask];
+                cell& c = cells_[slot_index(pos)];
                 const std::size_t seq = c.seq.load(std::memory_order_acquire);
                 const auto dif = static_cast<std::ptrdiff_t>(seq - (pos + 1));
                 if (dif == 0) {
@@ -83,7 +109,8 @@ namespace huxint::nexus::detail {
                 std::ptrdiff_t dif = 0;
                 for (; count < limit; ++count) {
                     const std::size_t slot = pos + count;
-                    const std::size_t seq = cells_[slot & mask].seq.load(std::memory_order_acquire);
+                    const std::size_t seq =
+                        cells_[slot_index(slot)].seq.load(std::memory_order_acquire);
                     dif = static_cast<std::ptrdiff_t>(seq - (slot + 1));
                     if (dif != 0) {
                         break;
@@ -101,7 +128,7 @@ namespace huxint::nexus::detail {
                     continue;
                 }
                 for (std::size_t i = 0; i < count; ++i) {
-                    cell& c = cells_[(pos + i) & mask];
+                    cell& c = cells_[slot_index(pos + i)];
                     out[i] = c.value;
                     c.seq.store(pos + i + Capacity, std::memory_order_release);
                 }
@@ -118,18 +145,9 @@ namespace huxint::nexus::detail {
         }
 
     private:
-        /// 槽按缓存行填充: 相邻槽由不同生产者同时写入(tail_ 递增即分发相邻
-        /// 位置), 密排时一行内四个槽的写入互相失效. 实测 8 生产者吞吐差约
-        /// 8%. 代价是环体积四倍, 池的常驻内存因此由容量直接决定
-        /// (见 queue_cap 缺省值的取舍)
-        struct alignas(64) cell {
-            std::atomic<std::size_t> seq;
-            T value{};
-        };
-
         alignas(64) std::atomic<std::size_t> head_{0};
         alignas(64) std::atomic<std::size_t> tail_{0};
-        std::array<cell, Capacity> cells_;
+        alignas(64) std::array<cell, Capacity> cells_;
     };
 
 } // namespace huxint::nexus::detail

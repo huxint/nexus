@@ -22,14 +22,6 @@ namespace huxint::nexus {
 
     namespace detail {
 
-        /// 机器字以内的整数 iota 可按下标计算, 整个区间的长度可用 size_t 表示.
-        template <typename R>
-        inline constexpr bool indexed_iota_v = false;
-
-        template <std::integral I, std::integral Bound>
-        inline constexpr bool indexed_iota_v<std::ranges::iota_view<I, Bound>> =
-            sizeof(I) <= sizeof(std::size_t) && sizeof(Bound) <= sizeof(std::size_t);
-
         /// 多趟区间的左值引用可借用; 单趟输入可能反复引用同一个缓存,
         /// 必须在推进迭代器前保存值快照. prvalue/proxy 同样保存 range_value_t.
         template <typename V>
@@ -382,9 +374,21 @@ namespace huxint::nexus {
                 } else {
                     self->invoke(std::forward<Body>(body));
                 }
-                if (self->remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                self->complete_one(p);
+            }
+
+            template <typename Pool>
+            void complete_one(const Pool& p) noexcept {
+                if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     pool_access::bump(p);
                 }
+            }
+
+            template <typename Pool>
+            void wait_all(Pool& p) noexcept {
+                auto done_fn = [&] { return this->done(); };
+                pool_access::help_until(p, done_fn,
+                                        [&] { pool_access::sleep_until_bumped(p, done_fn); });
             }
 
             /// 每元素隔离异常: 一个元素失败不能跳过同块剩余元素.
@@ -394,6 +398,12 @@ namespace huxint::nexus {
                     body();
                 } catch (...) {
                     fail(std::current_exception());
+                }
+            }
+
+            void fail(std::exception_ptr e) noexcept {
+                if (!errored_.exchange(true, std::memory_order_relaxed)) {
+                    first_ = std::move(e);
                 }
             }
 
@@ -407,22 +417,19 @@ namespace huxint::nexus {
             }
 
         private:
-            void fail(std::exception_ptr e) noexcept {
-                if (!errored_.exchange(true, std::memory_order_relaxed)) {
-                    first_ = std::move(e);
-                }
-            }
-
             std::atomic<std::size_t> remaining_;
             std::atomic<bool> errored_{false};
             std::exception_ptr first_;
         };
 
-        /// 只为 worker 任务分配节点和记账, 小块由一个游标分发.
-        /// 元素访问器与其引用的数据存活至帮助式汇合结束.
+        /// 栈上零分配的批量分发骨架: 按线程数提交少量侵入式节点, 小块由原子游标动态领取
         template <typename Pool, typename F>
         std::expected<void, std::exception_ptr> bulk_for(Pool& p, std::size_t n, F&& fn) {
+            if (n == 0) {
+                return {};
+            }
             constexpr auto blocks_per_worker = 128uz;
+            constexpr std::size_t stack_nodes_cap = 64;
             const auto threads = p.thread_count();
             const auto per_worker = n / threads + (n % threads != 0);
             const auto grain = std::max(
@@ -430,8 +437,6 @@ namespace huxint::nexus {
             const auto blocks = n / grain + (n % grain != 0);
             const auto tasks = std::min(blocks, threads);
             for_join join{tasks};
-            // 首块按任务号分配; 后续领取只需一次 relaxed RMW.
-            // 块数与线程数成比例, 游标不会随元素总数膨胀.
             std::atomic<std::size_t> next{tasks};
             auto work = [&](std::size_t block) {
                 for (;;) {
@@ -446,12 +451,54 @@ namespace huxint::nexus {
                     }
                 }
             };
-            auto make = [&](std::size_t block) {
-                return [self = &join, pool = &p, f = &work, block](bool run) noexcept {
-                    for_join::settle(self, *pool, run, [&] { (*f)(block); });
-                };
+
+            struct bulk_node : pool_access::intrusive_node<Pool> {
+                for_join* join_ptr = nullptr;
+                const Pool* pool_ptr = nullptr;
+                decltype(work)* work_ptr = nullptr;
+                std::size_t block = 0;
+
+                static void run_entry(task_header* hdr, void*, std::size_t,
+                                      task_action action) noexcept {
+                    auto* node = static_cast<bulk_node*>(hdr);
+                    if (action == task_action::destroy) {
+                        return;
+                    }
+                    for_join* j = node->join_ptr;
+                    const Pool* pool = node->pool_ptr;
+                    if (action == task_action::cancel) {
+                        node->tracer.end(task_outcome::cancelled);
+                        j->fail(shared_error<operation_cancelled>());
+                        j->complete_one(*pool);
+                        return;
+                    }
+                    node->tracer.begin();
+                    j->invoke([&] { (*node->work_ptr)(node->block); });
+                    node->tracer.end(task_outcome::completed);
+                    // complete_one 后调用方随时可返回并销毁栈上的 node, 此后不得再触碰 node
+                    j->complete_one(*pool);
+                }
             };
-            return join.run(p, std::views::iota(std::size_t{0}, tasks), make);
+
+            std::array<bulk_node, stack_nodes_cap> stack_nodes;
+            std::vector<bulk_node> heap_nodes;
+            bulk_node* nodes = stack_nodes.data();
+            if (tasks > stack_nodes_cap) [[unlikely]] {
+                heap_nodes.resize(tasks);
+                nodes = heap_nodes.data();
+            }
+            for (std::size_t i = 0; i < tasks; ++i) {
+                nodes[i].exec = &bulk_node::run_entry;
+                nodes[i].join_ptr = &join;
+                nodes[i].pool_ptr = &p;
+                nodes[i].work_ptr = &work;
+                nodes[i].block = i;
+            }
+            if (auto ok = pool_access::submit_intrusive_batch(p, nodes, tasks); !ok) {
+                return std::unexpected(submit_error_ptr(ok.error()));
+            }
+            join.wait_all(p);
+            return join.result();
         }
 
         template <typename R>
@@ -498,9 +545,10 @@ namespace huxint::nexus {
     /**
      * @brief 并行遍历: 对每个元素调用 f, 阻塞至全部完成; 单元素失败不跳过其余元素.
      *
-     * 默认由少量任务动态领取块, 回调仍接收单个元素. 连续区间直接借用, 整数 iota 按需生成.
-     * 其他区间在提交线程准备元素指针/值快照, 保持用户迭代器串行访问与
-     * 准备期失败的整批回滚. 单趟输入的左值引用也必须快照.
+     * 默认由少量栈上侵入式任务动态领取块(零堆分配), 回调仍接收单个元素.
+     * 所有 sized random_access_range(含连续容器、deque、iota 及 reverse/stride/zip/transform 等视图)
+     * 均直接按下标并行访问; 非随机访问区间在提交线程准备元素指针/值快照, 保持用户迭代器串行访问
+     * 与准备期失败的整批回滚.
      *
      * 本池 worker 等待时帮助执行任务. f 会被并发调用; 调度粒度由库管理.
      */
@@ -514,12 +562,22 @@ namespace huxint::nexus {
                 auto* data = std::ranges::data(range);
                 return detail::bulk_for(p, static_cast<std::size_t>(std::ranges::size(range)),
                     [&](std::size_t i) { std::invoke(fn, data[i]); });
-            } else if constexpr (detail::indexed_iota_v<std::remove_cvref_t<R>> &&
+            } else if constexpr (std::ranges::random_access_range<R> &&
                                  std::ranges::sized_range<R>) {
                 const auto first = std::ranges::begin(range);
                 using difference_t = std::ranges::range_difference_t<R>;
-                return detail::bulk_for(p, static_cast<std::size_t>(std::ranges::size(range)),
-                    [&](std::size_t i) { std::invoke(fn, first[static_cast<difference_t>(i)]); });
+                const auto count = static_cast<std::size_t>(std::ranges::size(range));
+                if constexpr (detail::carry_by_pointer_v<R>) {
+                    return detail::bulk_for(p, count, [&](std::size_t i) {
+                        std::invoke(fn, first[static_cast<difference_t>(i)]);
+                    });
+                } else {
+                    using value_t = std::ranges::range_value_t<R>;
+                    return detail::bulk_for(p, count, [&](std::size_t i) {
+                        value_t v(first[static_cast<difference_t>(i)]);
+                        std::invoke(fn, static_cast<detail::parallel_arg_t<R>>(v));
+                    });
+                }
             } else {
                 std::vector<detail::carried_element<R>> elements;
                 if constexpr (std::ranges::sized_range<R>) {

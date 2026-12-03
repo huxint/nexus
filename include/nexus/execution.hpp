@@ -24,10 +24,12 @@ namespace huxint::nexus::ex {
 
     namespace exd {
 
-        /// connect 产物: start() 把完成工作投递到池. op state 由消费者按
-        /// sender/receiver 协议原地持有至完成信号发出, 闭包捕获 this 依赖此约定
+        /// connect 产物: start() 将内嵌的侵入式节点直接投递到池(零节点分配, 零锁).
+        /// op state 由消费者按 sender/receiver 协议原地持有至完成信号发出
         template <typename Pool, typename Receiver>
-        class schedule_op {
+        class schedule_op : private detail::pool_access::intrusive_node<Pool> {
+            using base_node = detail::pool_access::intrusive_node<Pool>;
+
         public:
             template <typename R>
                 requires std::constructible_from<Receiver, R&&>
@@ -45,28 +47,38 @@ namespace huxint::nexus::ex {
                     stdexec::set_stopped(std::move(rcvr_));
                     return;
                 }
-                // receiver 的完成操作按 P2300 为 noexcept(stdexec 静态断言之);
-                // 经 execute_raw 感知 shutdown(discard) 丢弃, 并在开跑前复查停止请求
-                auto ok = detail::pool_access::execute_raw(*pool_, [this](bool run) noexcept {
-                    if (!run ||
-                        stdexec::get_stop_token(stdexec::get_env(rcvr_)).stop_requested()) {
-                        stdexec::set_stopped(std::move(rcvr_));
-                    } else {
-                        stdexec::set_value(std::move(rcvr_));
-                    }
-                });
+                this->exec = &run_entry;
+                auto ok = detail::pool_access::submit_intrusive(*pool_, *this);
                 if (ok) {
                     return;
                 }
-                // 提交被拒不等于完成: 池已关闭报停止, 分配失败经共享错误指针报告
-                if (ok.error() == submit_error::stopped) {
-                    stdexec::set_stopped(std::move(rcvr_));
-                } else {
-                    stdexec::set_error(std::move(rcvr_), detail::shared_error<std::bad_alloc>());
-                }
+                // 侵入式节点零分配, 唯一拒绝原因为池已关闭
+                stdexec::set_stopped(std::move(rcvr_));
             }
 
         private:
+            static void run_entry(detail::task_header* hdr, void*, std::size_t,
+                                  detail::task_action action) noexcept {
+                auto* self = static_cast<schedule_op*>(static_cast<base_node*>(hdr));
+                if (action == detail::task_action::destroy) {
+                    return;
+                }
+                if (action == detail::task_action::cancel) {
+                    self->tracer.end(task_outcome::cancelled);
+                    stdexec::set_stopped(std::move(self->rcvr_));
+                    return;
+                }
+                self->tracer.begin();
+                if (stdexec::get_stop_token(stdexec::get_env(self->rcvr_)).stop_requested()) {
+                    self->tracer.end(task_outcome::cancelled);
+                    stdexec::set_stopped(std::move(self->rcvr_));
+                } else {
+                    // 先记录 end 再移交 receiver: set_value 可能立即销毁 op_state
+                    self->tracer.end(task_outcome::completed);
+                    stdexec::set_value(std::move(self->rcvr_));
+                }
+            }
+
             Pool* pool_;
             Receiver rcvr_;
         };

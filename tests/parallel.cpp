@@ -8,6 +8,7 @@
 #include <chrono>
 #include <concepts>
 #include <cstddef>
+#include <deque>
 #include <exception>
 #include <expected>
 #include <forward_list>
@@ -539,6 +540,41 @@ TEST_SUITE("huxint::nexus.parallel") {
         std::forward_list<int> data{1, 2, 3, 4};
         REQUIRE(parallel_for(p, data, [](int& x) { x *= 2; }).has_value());
         CHECK(std::ranges::equal(data, std::vector<int>{2, 4, 6, 8}));
+    }
+
+    TEST_CASE("random_access_non_contiguous_ranges_index_directly") {
+        pool p({.threads = 4});
+
+        SUBCASE("deque_in_place") {
+            std::deque<int> dq(512);
+            std::iota(dq.begin(), dq.end(), 1);
+            REQUIRE(parallel_for(p, dq, [](int& x) { x *= 3; }).has_value());
+            for (std::size_t i = 0; i < dq.size(); ++i) {
+                CHECK(dq[i] == static_cast<int>(i + 1) * 3);
+            }
+        }
+
+        SUBCASE("reverse_and_stride_views") {
+            std::vector<int> v(128, 1);
+            REQUIRE(parallel_for(p, v | std::views::reverse | std::views::stride(2),
+                                 [](int& x) { x = 7; }).has_value());
+            int sevens = 0;
+            for (int x : v) {
+                sevens += (x == 7);
+            }
+            CHECK(sevens == 64);
+        }
+
+        SUBCASE("zip_view") {
+            std::vector<int> a(256, 2);
+            std::vector<int> b(256, 3);
+            std::atomic<int> sum{0};
+            REQUIRE(parallel_for(p, std::views::zip(a, b), [&](auto pair) {
+                        sum.fetch_add(std::get<0>(pair) + std::get<1>(pair),
+                                      std::memory_order_relaxed);
+                    }).has_value());
+            CHECK(sum.load() == 256 * 5);
+        }
     }
 
     TEST_CASE("generated_move_only_values_survive_preparation") {

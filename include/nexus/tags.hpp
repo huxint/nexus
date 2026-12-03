@@ -21,21 +21,15 @@ namespace huxint::nexus {
 
         /// 容量合法性在标签类型上约束: 非法值(含 0)在写出标签处即编译失败,
         /// 不会被当作"未提供"而静默替换为缺省值
-        template <std::size_t N>
-            requires(N >= 1)
-        struct worker_cap_flag {};
-
         template <std::size_t Global, std::size_t Local>
             requires(Global >= 2 && std::has_single_bit(Global) && Local >= 2 &&
                      std::has_single_bit(Local))
         struct queue_cap_flag {};
 
-        /// queue_cap 标签的缺省容量. 全局环每槽按缓存行填充, 故容量直接
-        /// 决定池的常驻内存(每层 Global x 64B): 65536 槽 = 4 MiB/层.
-        /// 这是拿内存换吞吐 - 实测降到 8192 后 8 生产者场景积压溢出环,
-        /// 落到自旋锁保护的溢出链上, 吞吐掉一半以上. 内存敏感的部署
-        /// 可用 queue_cap<N> 自行下调, 正确性不受影响
-        inline constexpr std::size_t queue_cap_default_global = 65536;
+        /// queue_cap 标签的缺省容量. mpmc_ring 采用紧凑 16B 槽 + 缓存行转置索引,
+        /// 每层常驻内存为 Global x 16B: 16384 槽 = 256 KiB/层, 兼顾多生产者
+        /// 突发吸收与 L2/L3 缓存局部性; 环满后自动转入同序侵入式溢出链
+        inline constexpr std::size_t queue_cap_default_global = 16384;
         inline constexpr std::size_t queue_cap_default_local = 256;
     } // namespace detail
 
@@ -44,15 +38,10 @@ namespace huxint::nexus {
     /// 特性标签: trace - 启用调试钩子
     inline constexpr detail::trace_flag trace{};
 
-    /// 值标签: worker_cap<N> - workers 以 inplace_vector<jthread, N> 静态容量存储;
-    /// 不带该标签时使用 std::vector 动态存储
-    template <std::size_t N>
-    inline constexpr detail::worker_cap_flag<N> worker_cap{};
-
     /// 值标签: queue_cap<Global, Local> - 全局无锁环每层容量与 worker 本地
     /// deque 容量(均须为 2 的幂且至少为 2). 容量决定队列类型尺寸, 故只能做编译期标签.
     /// 全局环满后溢出链接管, 提交不等待空槽; 容量影响内存占用与快路径占比.
-    /// 大环吸收多生产者积压, 避免溢出链自旋锁争用; 缺省 65536/256
+    /// 缺省 16384/256
     template <std::size_t Global = detail::queue_cap_default_global,
               std::size_t Local = detail::queue_cap_default_local>
     inline constexpr detail::queue_cap_flag<Global, Local> queue_cap{};
@@ -63,11 +52,6 @@ namespace huxint::nexus {
 
         /// 值标签的容量提取; 非该类标签取 0. 标签自身约束容量为正,
         /// 故 0 只可能表示"未提供"
-        template <typename T>
-        inline constexpr std::size_t worker_cap_of = 0;
-        template <std::size_t N>
-        inline constexpr std::size_t worker_cap_of<worker_cap_flag<N>> = N;
-
         template <typename T>
         inline constexpr std::size_t global_cap_of = 0;
         template <std::size_t G, std::size_t L>
@@ -80,18 +64,12 @@ namespace huxint::nexus {
 
         /// 可作池模板实参的特性标签: 非标签值(如 basic_pool<3>)在实例化处即被拒
         template <typename T>
-        concept pool_flag = std::same_as<T, priority_flag> || std::same_as<T, trace_flag> ||
-                            worker_cap_of<T> != 0 || global_cap_of<T> != 0;
+        concept pool_flag =
+            std::same_as<T, priority_flag> || std::same_as<T, trace_flag> || global_cap_of<T> != 0;
 
         /// 同类值标签的出现次数(池侧 static_assert 限定至多一份)
         template <typename... Flags>
-        inline constexpr std::size_t worker_cap_count_v = (0uz + ... + (worker_cap_of<Flags> != 0));
-        template <typename... Flags>
         inline constexpr std::size_t queue_cap_count_v = (0uz + ... + (global_cap_of<Flags> != 0));
-
-        /// 聚合提取容量: 0 = 动态存储(未提供 worker_cap)
-        template <typename... Flags>
-        inline constexpr std::size_t worker_capacity_v = std::max({worker_cap_of<Flags>..., 0uz});
 
         /// 无 queue_cap 标签时折叠为 0, 替换为缺省值
         template <typename... Flags>

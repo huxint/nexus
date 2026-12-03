@@ -196,15 +196,14 @@ namespace {
     };
     struct nexus_fork {
         using pool_t = huxint::nexus::pool;
-        static void go(pool_t& p, std::atomic<std::size_t>& leaves, std::size_t d) noexcept {
+        static void go(pool_t& p, std::atomic<std::size_t>& leaves, std::size_t d) {
             if (d == 0) {
                 leaves.fetch_add(1, std::memory_order_release);
                 return;
             }
-            // work-first: 一支入队供窃取, 一支内联沿深度优先(与扩展
-            // 基线中 TBB 行的派生形态同款)
-            require_success(p.fork_join([&p, &leaves, d]() noexcept { go(p, leaves, d - 1); },
-                                        [&p, &leaves, d]() noexcept { go(p, leaves, d - 1); }));
+            // 结构化 work-first 分治: 一支入队供窃取, 一支内联, 返回前两支均完成(零堆分配)
+            require_success(p.fork_join([&] { go(p, leaves, d - 1); },
+                                        [&] { go(p, leaves, d - 1); }));
         }
     };
 
@@ -572,9 +571,7 @@ int main(int argc, char** argv) {
 
         using prio_pool = huxint::nexus::basic_pool<huxint::nexus::priority>;
         using trace_pool = huxint::nexus::basic_pool<huxint::nexus::trace>;
-        using capped_pool = huxint::nexus::basic_pool<huxint::nexus::worker_cap<8>>;
-        using all_pool = huxint::nexus::basic_pool<huxint::nexus::priority, huxint::nexus::trace,
-                                                   huxint::nexus::worker_cap<8>>;
+        using all_pool = huxint::nexus::basic_pool<huxint::nexus::priority, huxint::nexus::trace>;
 
         // 各组合的测量闭包; 交错采样让它们在相近的系统状态下被测量
         const std::vector<std::pair<std::string_view, std::function<double(std::size_t)>>> combos =
@@ -588,8 +585,6 @@ int main(int argc, char** argv) {
                   h.on_end = [](huxint::nexus::trace_event) noexcept {};
                   return fire_rate_mops<trace_pool>(threads, c, std::move(h));
               }},
-             {"+ worker_cap<8>",
-              [&](std::size_t c) { return fire_rate_mops<capped_pool>(threads, c); }},
              {"all flags", [&](std::size_t c) { return fire_rate_mops<all_pool>(threads, c); }}};
 
         struct combo_row {

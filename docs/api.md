@@ -13,20 +13,20 @@
 | `submit(f, args...)` | 返回 `task<R>`，通过 `get()` 等待并取值；启用 `priority` 标签时支持 `submit(task_priority, f, args...)` |
 | `execute(f, args...)` | 即发即忘，回调须 `noexcept`；普通重载返回 `submit_status`，仅接收 `std::stop_token` 首参的重载返回 `[[nodiscard]] std::expected<std::stop_source, submit_error>`；启用 `priority` 标签时均支持 `task_priority` 首参重载 |
 | `submit_each(range, f)` | 批量提交单趟或多趟区间，元素按值拷贝入各闭包，返回 `std::expected<std::vector<task<R>>, submit_error>` |
-| `fork_join(f, g)` | `f` 入队、`g` 内联执行，返回 `submit_status`；`f` 须 `noexcept`，提交失败时不执行 `g`；由外部 `p.wait()` 汇合 |
+| `fork_join(f, g)` | 结构化 work-first 分治：`f` 入队、`g` 内联执行，阻塞等待两支均完成后汇合返回 `std::expected<R, std::exception_ptr>`（双非 `void` 返回 `std::pair<R1, R2>`，单非 `void` 返回该值，双 `void` 返回 `void`）；支持捕获栈局部变量与异常透传，在 worker 内嵌套调用自动帮助窃取、不死锁；池已关闭时两支均不执行并返回 `submit_error::stopped` |
 | `parallel_map(p, range, f)` | 惰性视图 `parallel_view`，首次迭代或 `run()` 时整批提交，按输入顺序产出 `std::expected<R, std::exception_ptr>` |
 | `parallel_for(p, range, f)` | 对每个元素调用返回 `void` 的 `f`，阻塞至完成，返回 `[[nodiscard]] std::expected<void, std::exception_ptr>`（首个提交或回调错误） |
 | `parallel_map_chunked(p, range, f, grain = 0)` | 要求 `std::ranges::forward_range`；按 `grain` 分块（`0` 或省略取 `p.thread_count()`），回调接收子区间视图，返回 `parallel_view` |
 | `parallel_for_chunked(p, range, f, grain = 0)` | 要求 `std::ranges::forward_range` 且 `f` 返回 `void`；分块规则同上，返回 `[[nodiscard]] std::expected<void, std::exception_ptr>` |
 
-`submit_status` 派生自 `std::expected<void, submit_error>`，去掉了类型级 `[[nodiscard]]`，由 `execute` 与 `fork_join` 返回。
+`submit_status` 派生自 `std::expected<void, submit_error>`，去掉了类型级 `[[nodiscard]]`，由 `execute` 返回。
 
 `parallel_map` / `parallel_map_chunked` 返回的 `parallel_view` 为单趟视图，不可拷贝且不可移动：
 迭代按原始顺序产出 `std::expected<R, std::exception_ptr>`，`run()` 可在不收集返回值时整批执行并返回首个错误，
 `batch_error()` 检查整批提交错误，`~parallel_view()` 阻塞至全部已提交任务完成。
 
-`parallel_for` 自动安排分块调度，单个元素抛出异常后仍会处理其余元素，并保留首个错误。
-连续区间可直接访问元素，机器字范围内的整数 `std::views::iota` 由工作线程按下标生成。
+`parallel_for` 自动安排分块调度（栈上侵入式节点零堆分配），单个元素抛出异常后仍会处理其余元素，并保留首个错误。
+所有 `sized_range` 且 `random_access_range` 的区间（含连续容器、`std::deque`、`std::views::iota` 及 `reverse` / `stride` / `zip` / `transform` 等视图）均直接按下标并行访问。
 
 区间类别与元素传递：
 - `parallel_map_chunked` 与 `parallel_for_chunked` 要求 `std::ranges::forward_range`，回调接收底层区间的子视图。

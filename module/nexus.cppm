@@ -37,7 +37,6 @@ export namespace huxint::nexus {
     using huxint::nexus::queue_cap;
     using huxint::nexus::task_priority;
     using huxint::nexus::trace;
-    using huxint::nexus::worker_cap;
 
     using huxint::nexus::no_worker;
     using huxint::nexus::task_outcome;

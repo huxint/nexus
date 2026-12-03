@@ -1100,18 +1100,6 @@ TEST_SUITE("huxint::nexus.pool") {
 
     // 特性标签组合
 
-    TEST_CASE("worker_cap_static_storage_clamps_threads") {
-        std::atomic<int> n{0};
-        basic_pool<worker_cap<1>> p; // threads = 0 -> hardware_concurrency, 收紧到 1
-        CHECK(p.thread_count() == std::size_t{1});
-
-        for (int i = 0; i < 100; ++i) {
-            p.execute([&n]() noexcept { n.fetch_add(1, std::memory_order_relaxed); });
-        }
-        p.wait();
-        CHECK(n.load() == 100);
-    }
-
     TEST_CASE("all_flags_combined") {
         tu::deadlock_watchdog wd(10s, "all_flags_combined");
         std::mutex m;
@@ -1124,7 +1112,7 @@ TEST_SUITE("huxint::nexus.pool") {
 
         std::atomic<bool> started{false};
         std::atomic<bool> observed_stop{false};
-        basic_pool<priority, trace, worker_cap<4>> p(
+        basic_pool<priority, trace, queue_cap<1024, 64>> p(
             {.threads = 2, .hooks = std::move(hooks)});
         CHECK(p.thread_count() == 2uz);
 
@@ -1277,11 +1265,8 @@ TEST_SUITE("huxint::nexus.pool") {
     // 容量合法性由标签类型约束: 0 不得被当作"未提供"而静默替换为缺省值
     template <std::size_t G, std::size_t L>
     concept valid_queue_cap = requires { typename detail::queue_cap_flag<G, L>; };
-    template <std::size_t N>
-    concept valid_worker_cap = requires { typename detail::worker_cap_flag<N>; };
     static_assert(valid_queue_cap<2, 2> && valid_queue_cap<65536, 256>);
     static_assert(!valid_queue_cap<0, 0> && !valid_queue_cap<0, 256> && !valid_queue_cap<24, 256>);
-    static_assert(valid_worker_cap<1> && !valid_worker_cap<0>);
 
     TEST_CASE("queue_cap_tiny_capacities_no_loss") {
         constexpr int n = 5000;
@@ -1530,55 +1515,114 @@ TEST_SUITE("huxint::nexus.pool") {
 #endif
     }
 
-    TEST_CASE("fork_join_work_first_recursive_sum") {
-        constexpr std::size_t n = 1uz << 16;
-        std::atomic<long> sum{0};
+    TEST_CASE("fork_join_structured_recursive_sum_with_return_values") {
+        constexpr std::size_t n = 1uz << 14;
         pool p({.threads = 4});
-        auto go = [&](auto&& self, std::size_t lo, std::size_t hi) -> void {
+        auto go = [&](auto&& self, std::size_t lo, std::size_t hi) -> long {
             if (hi - lo == 1) {
-                sum.fetch_add(static_cast<long>(lo), std::memory_order_relaxed);
-                return;
+                return static_cast<long>(lo);
             }
             const std::size_t mid = lo + (hi - lo) / 2;
-            p.fork_join([&, lo, mid]() noexcept { self(self, lo, mid); },
-                            [&, lo = mid, mid = hi]() noexcept { self(self, lo, mid); });
+            auto r = p.fork_join([&] { return self(self, lo, mid); },
+                                 [&] { return self(self, mid, hi); });
+            REQUIRE(r.has_value());
+            return r->first + r->second;
         };
-        go(go, 0, n);
-        p.wait();
-        CHECK(sum.load() == n * (n - 1) / 2);
+        CHECK(go(go, 0, n) == static_cast<long>(n * (n - 1) / 2));
     }
 
-    TEST_CASE("fork_join_inline_branch_runs_on_calling_thread") {
-        std::atomic<bool> submitted_ran{false};
-        std::thread::id inline_id{};
-        pool p({.threads = 2});
-        p.fork_join([&]() noexcept { submitted_ran.store(true); },
-                                      [&] { inline_id = std::this_thread::get_id(); });
-        CHECK(inline_id == std::this_thread::get_id());
-        p.wait();
-        CHECK(submitted_ran.load());
+    TEST_CASE("fork_join_joins_both_branches_before_return_and_handles_single_thread") {
+        tu::deadlock_watchdog wd(10s, "fork_join_single_thread");
+        for (const std::size_t threads : {1uz, 4uz}) {
+            pool p({.threads = threads});
+            std::thread::id inline_id{};
+            int left_local = 0;
+            auto r = p.fork_join(
+                [&] {
+                    left_local = 21;
+                    return left_local * 2;
+                },
+                [&] { inline_id = std::this_thread::get_id(); });
+            REQUIRE(r.has_value());
+            CHECK(*r == 42);
+            CHECK(left_local == 21); // 返回时两支必然已结束, 栈变量安全
+            CHECK(inline_id == std::this_thread::get_id());
+
+            // worker 内深层嵌套调用在单线程下也靠帮助式窃取推进, 不死锁
+            auto nested = p.submit([&] {
+                auto go = [&](auto&& self, int d) -> int {
+                    if (d == 0) {
+                        return 1;
+                    }
+                    auto res = p.fork_join([&] { return self(self, d - 1); },
+                                           [&] { return self(self, d - 1); });
+                    return res ? res->first + res->second : -1;
+                };
+                return go(go, 8);
+            });
+            CHECK(nested.get().value_or(-1) == 256);
+        }
     }
 
-    // 内联分支的异常按直接调用语义传播: 连 bad_alloc 也不折成提交失败
-    TEST_CASE("fork_join_inline_branch_exception_propagates_unchanged") {
-        std::atomic<bool> forked{false};
+    TEST_CASE("fork_join_captures_exceptions_from_either_branch") {
         pool p({.threads = 2});
-        CHECK_THROWS_AS(p.fork_join(
-                            [&]() noexcept { forked.store(true, std::memory_order_relaxed); },
-                            [] { throw std::bad_alloc{}; }),
-                        std::bad_alloc);
-        p.wait();
-        CHECK(forked.load());
+
+        SUBCASE("forked_branch_throws") {
+            auto r = p.fork_join([]() -> int { throw std::runtime_error("left"); },
+                                 [] { return 1; });
+            REQUIRE(!r.has_value());
+            CHECK_THROWS_WITH_AS(std::rethrow_exception(r.error()), "left", std::runtime_error);
+        }
+
+        SUBCASE("inline_branch_throws") {
+            std::atomic<bool> forked{false};
+            auto r = p.fork_join(
+                [&] { forked.store(true, std::memory_order_release); },
+                [] { throw std::bad_alloc{}; });
+            REQUIRE(!r.has_value());
+            CHECK_THROWS_AS(std::rethrow_exception(r.error()), std::bad_alloc);
+            CHECK(forked.load(std::memory_order_acquire)); // 返回前 f 同样已完成
+        }
+
+        SUBCASE("both_throw_reports_first_branch_error") {
+            auto r = p.fork_join([] { throw std::runtime_error("first"); },
+                                 [] { throw std::runtime_error("second"); });
+            REQUIRE(!r.has_value());
+            CHECK_THROWS_WITH_AS(std::rethrow_exception(r.error()), "first", std::runtime_error);
+        }
     }
 
     TEST_CASE("fork_join_on_stopped_pool_returns_stopped_and_skips_inline") {
         pool p({.threads = 2});
         p.shutdown(shutdown_policy::discard);
         bool inline_ran = false;
-        auto r = p.fork_join([]() noexcept {}, [&] { inline_ran = true; });
+        auto r = p.fork_join([] {}, [&] { inline_ran = true; });
         REQUIRE(!r);
-        CHECK(r.error() == submit_error::stopped);
+        CHECK(submit_error_of(r.error()) == submit_error::stopped);
         CHECK(!inline_ran);
+    }
+
+    TEST_CASE("fork_join_unblocks_with_cancelled_on_shutdown_discard") {
+        tu::deadlock_watchdog wd(10s, "fork_join_discard");
+        pool p({.threads = 1});
+        tu::gate g;
+        g.block_all(p, 1);
+
+        std::optional<std::expected<void, std::exception_ptr>> result;
+        std::latch inline_started{1};
+        std::jthread caller([&] {
+            result = p.fork_join([] {}, [&] { inline_started.count_down(); });
+        });
+        inline_started.wait();
+
+        std::jthread dropper([&] { p.shutdown(shutdown_policy::discard); });
+        caller.join();
+        g.release();
+        dropper.join();
+
+        REQUIRE(result.has_value());
+        REQUIRE(!result->has_value());
+        CHECK(is_cancelled(result->error()));
     }
 
     // 全池等待的两条性质(worker 记账为单写者存储, 唤醒由取活落空的 worker 通告)
@@ -1596,8 +1640,9 @@ TEST_SUITE("huxint::nexus.pool") {
                         leaves.fetch_add(1, std::memory_order_relaxed);
                         return;
                     }
-                    p.fork_join([&, d]() noexcept { self(self, d - 1); },
-                                [&, d]() noexcept { self(self, d - 1); });
+                    if (p.execute([&, d]() noexcept { self(self, d - 1); })) {
+                        self(self, d - 1);
+                    }
                 };
                 int expect = 0;
                 for (int round = 0; round < 200; ++round) {
